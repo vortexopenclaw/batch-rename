@@ -54,10 +54,10 @@ def check_tag(root, tag):
     version, _ = bundle(root)
     if match.group(1) != version:
         fail(f'tag {tag} does not match Info.plist version {version}')
-    worker = json.loads((root / 'workers/batch-rename/wrangler-github.json').read_text())
+    worker = json.loads((root / 'workers/batch-rename/wrangler.json').read_text())
     pinned = worker.get('vars', {}).get('RELEASE_TAG')
     if pinned != tag:
-        fail(f'wrangler-github.json RELEASE_TAG {pinned!r} must equal the tag being released {tag!r}')
+        fail(f'wrangler.json RELEASE_TAG {pinned!r} must equal the tag being released {tag!r}')
     check_readme(root)
 
 

@@ -24,7 +24,7 @@ bash scripts/test-direct.sh
 python3 scripts/test-release-update.py
 python3 scripts/test-review-rules.py
 bash scripts/test-update-bundle.sh
-node --test workers/batch-rename/github-updates.test.mjs
+node --test workers/batch-rename/updates.test.mjs
 git diff --check
 ```
 

@@ -7,7 +7,7 @@ This is the canonical procedure for shipping a Batch Rename update. Updater beha
 - Manifest: `https://batch-rename-updates.vortexradar.workers.dev/batch-rename/manifest.json`
 - Archive: `https://batch-rename-updates.vortexradar.workers.dev/batch-rename/download`
 
-The `batch-rename-updates` Cloudflare Worker (`workers/batch-rename/github-updates.mjs`, configured by `wrangler-github.json`) serves the `manifest.json` and archive of exactly one GitHub release, pinned by `RELEASE_TAG`. It follows GitHub redirects server-side, rejects query strings, other routes, unsafe asset keys, and write methods, and needs no R2 access, GitHub token, or user data. Clients verify everything themselves.
+The `batch-rename-updates` Cloudflare Worker (`workers/batch-rename/updates.mjs`, configured by `wrangler.json`) serves the `manifest.json` and archive of exactly one release from its own static assets, so clients do not depend on GitHub. `scripts/stage-worker.py` copies the verified release into the ignored `workers/batch-rename/public/` directory and rejects a version that does not match the pinned `RELEASE_TAG` or an archive with the wrong checksum. The GitHub release stays the public record. The Worker rejects query strings, other routes, unsafe asset keys, and write methods. Clients verify everything themselves.
 
 `Resources/UpdateConfiguration.json` holds the public Ed25519 trust key. Never change it in a routine release: every installed client trusts only that key. The private key exists only as the GitHub repository secret `BATCH_RENAME_ED25519_PRIVATE_KEY` (base64 raw 32-byte seed). Do not retrieve, export, or paste it.
 
@@ -18,7 +18,7 @@ The `batch-rename-updates` Cloudflare Worker (`workers/batch-rename/github-updat
 
 ## Release sequence
 
-1. In one reviewed commit, raise `CFBundleShortVersionString` and `CFBundleVersion` in `Resources/Info.plist`, update the README title to `# Batch Rename <version> (build <build>)`, and set `RELEASE_TAG` in `workers/batch-rename/wrangler-github.json` to the new tag (`v<version>` or `v<version>-beta`). CI rejects any mismatch.
+1. In one reviewed commit, raise `CFBundleShortVersionString` and `CFBundleVersion` in `Resources/Info.plist`, update the README title to `# Batch Rename <version> (build <build>)`, and set `RELEASE_TAG` in `workers/batch-rename/wrangler.json` to the new tag (`v<version>` or `v<version>-beta`). CI rejects any mismatch.
 2. Run the headless checks from the repository root with a physical scratch directory:
 
    ```sh
@@ -46,11 +46,18 @@ The `batch-rename-updates` Cloudflare Worker (`workers/batch-rename/github-updat
 
    `verify-release` checks both signatures, the strict payload, a version and build strictly greater than the previous release, the archive checksum and name, then extracts the ZIP with the client's `UpdateArchive` and runs `UpdateInstaller.validateBundle` (bundle identity, minimum macOS, and `codesign`).
 6. Publish the verified draft and read the public assets back. Never replace archive bytes of a published release.
-7. Never deploy the Worker with a new `RELEASE_TAG` before that GitHub release is published; until then the feed returns 503. Deploy the Worker with existing authorized Cloudflare access: `wrangler deploy --config workers/batch-rename/wrangler-github.json`. Read both live endpoints back with an app User-Agent, compare the manifest bytes and archive SHA-256 with the release, and verify the signatures.
+7. After the GitHub release is published, stage and deploy with existing authorized Cloudflare access:
+
+   ```sh
+   python3 scripts/stage-worker.py release-assets/<version>
+   wrangler deploy --config workers/batch-rename/wrangler.json
+   ```
+
+   Read both live endpoints back repeatedly (at least 30 requests each, not one) with an app User-Agent, compare the manifest bytes and archive SHA-256 with the release, and verify the signatures.
 
 ## Rolling back
 
-Clients never install an older version, and clients that saw a newer manifest reject older ones by sequence. Re-pinning `RELEASE_TAG` to an older release only stops new installs of the bad one. To fix a bad release, ship a newer version and build.
+Clients never install an older version, and clients that saw a newer manifest reject older ones by sequence. Re-pinning `RELEASE_TAG` to an older release and staging it only stops new installs of the bad one. To fix a bad release, ship a newer version and build.
 
 ## History
 

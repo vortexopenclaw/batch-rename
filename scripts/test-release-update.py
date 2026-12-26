@@ -91,7 +91,7 @@ class ReleaseMetadataCheckTests(unittest.TestCase):
         (root / 'Resources/Info.plist').write_bytes(plistlib.dumps(dict(CFBundleIdentifier='com.vortexopenclaw.batch-rename', CFBundleShortVersionString=version, CFBundleVersion=build)))
         (root / 'README.md').write_text((readme if readme is not None else f'# Batch Rename {version} (build {build})') + '\n\nText.\n')
         (root / 'workers/batch-rename').mkdir(parents=True)
-        (root / 'workers/batch-rename/wrangler-github.json').write_text(json.dumps(dict(name='batch-rename-updates', vars=dict(RELEASE_TAG=release_tag))))
+        (root / 'workers/batch-rename/wrangler.json').write_text(json.dumps(dict(name='batch-rename-updates', vars=dict(RELEASE_TAG=release_tag))))
         return root
 
     def run_check(self, *args, stdin=''):

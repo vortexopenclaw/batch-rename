@@ -21,10 +21,10 @@ class ReviewRulesTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if shutil.which('ocr') is None:
-            raise RuntimeError('Install @alibaba-group/open-code-review@1.14.1 first')
+            raise RuntimeError('Install @alibaba-group/open-code-review@1.14.4 first')
         version = run('ocr', '--version')
-        if ' v1.14.1 ' not in version:
-            raise RuntimeError('These checks qualify OCR v1.14.1 only')
+        if ' v1.14.4 ' not in version:
+            raise RuntimeError('These checks qualify OCR v1.14.4 only')
         scratch_value = os.environ.get('BATCH_RENAME_SCRATCH') or os.environ.get('TMPDIR')
         if not scratch_value:
             raise RuntimeError('Set BATCH_RENAME_SCRATCH or TMPDIR to a writable scratch directory')
@@ -39,7 +39,7 @@ class ReviewRulesTests(unittest.TestCase):
             'Sources/RenameCore/Core.swift', 'Sources/RenameCore/Updater.swift',
             'Sources/BatchRename/App.swift', 'Sources/BatchRename/AppUpdater.swift',
             'Tests/RenameCoreTests/CoreTests.swift', 'scripts/test-release-update.py',
-            'workers/batch-rename/github-updates.test.mjs', 'workers/batch-rename/github-updates.mjs',
+            'workers/batch-rename/updates.test.mjs', 'workers/batch-rename/updates.mjs',
             'Resources/Info.plist', 'README.md', 'docs/UPDATES.md',
             '.env.scratch', 'release-assets/archive.json', 'build/generated.swift',
             'dist-next-v012/generated.swift', 'private.key', 'SAFETY-REVIEW.md',
