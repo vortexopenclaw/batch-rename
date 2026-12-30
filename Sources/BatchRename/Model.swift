@@ -313,10 +313,23 @@ struct PathMap {
         guard state == .idle else { return }
         let entries = rows.filter { selection.contains($0.id) }.map(\.entry)
         excluded.formUnion(entries.map(\.path))
-        inventory.removeRoots(matching: entries)
         rows.removeAll { selection.contains($0.id) }
+        forgetEmptiedRoots(entries)
         selection = []
         preview()
+    }
+    /// Exclusions hide the removed rows. A root stays while anything it added is still listed
+    /// (a folder's contents, a clip's companions) and is forgotten once nothing is, so deleting
+    /// it later is not reported.
+    private func forgetEmptiedRoots(_ removed: [Entry]) {
+        func sources(_ paths: [String]) -> (paths: Set<String>, groups: Set<String>) {
+            (Set(paths.flatMap { PathMap.selfAndAncestors($0).map(String.init) }), companions ? Set(paths.map { Self.group($0) }) : [])
+        }
+        let gone = sources(removed.map(\.path)), kept = sources(rows.map(\.entry.path))
+        func adds(_ root: String, _ to: (paths: Set<String>, groups: Set<String>)) -> Bool { to.paths.contains(root) || to.groups.contains(Self.group(root)) }
+        inventory.roots.removeAll { adds($0, gone) && !adds($0, kept) }
+        // Also drops other spellings of the same item.
+        inventory.removeRoots(matching: removed.filter { !adds($0.path, kept) })
     }
     func clear() {
         guard state == .idle else { return }
@@ -528,10 +541,14 @@ struct PathMap {
     func rebuild() {
         guard state == .idle else { rebuildPending = true; return }
         rebuildPending = false
-        // Only an explicit drop restores exclusions (including descendants of a dropped folder).
-        for url in pendingURLs {
-            let path = url.standardizedFileURL.path
-            excluded = excluded.filter { $0 != path && !$0.hasPrefix(path + "/") }
+        // Only an explicit drop restores exclusions (including descendants of a dropped folder,
+        // and companions of a dropped clip when none of its group is listed).
+        if !pendingURLs.isEmpty && !excluded.isEmpty {
+            let dropped = Set(pendingURLs.map { $0.standardizedFileURL.path })
+            let groups = companions ? Set(dropped.map { Self.group($0) }).subtracting(rows.map { Self.group(of: $0) }) : []
+            excluded = excluded.filter { path in
+                !groups.contains(Self.group(path)) && !PathMap.selfAndAncestors(path).contains { dropped.contains(String($0)) }
+            }
         }
         inventory.append(pendingURLs.map(\.path))
         pendingURLs = []

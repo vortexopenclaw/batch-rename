@@ -127,5 +127,50 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertTrue(try row(m, front).done)
         XCTAssertEqual(m.visibleRows.count, 2); XCTAssertEqual(m.pendingCount, 1)
     }
+
+    // MARK: 3. Removing one row removes only that row
+
+    @MainActor func testRemovingClipKeepsItsCompanions() async throws {
+        let f = try file(front); try file(rear); try file("2026_1024_222430_004409F.LRV"); let other = try file("other.MP4")
+        let m = try await model([f], companions: true)
+        try await remove(m, front)
+        m.add([url(other)]); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), [rear, "2026_1024_222430_004409F.LRV", "other.MP4"])
+        m.apply(); try await waitForIdle(m); m.undo(); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), [rear, "2026_1024_222430_004409F.LRV", "other.MP4"])
+        XCTAssertTrue(exists(f))
+        m.add([url(f)]); try await waitForIdle(m)
+        XCTAssertEqual(m.rows.count, 4, "Dropping the clip again restores it")
+    }
+    @MainActor func testRemovingFolderRowKeepsItsContents() async throws {
+        let trip = root.appendingPathComponent("trip"); try file("a.txt", in: trip); try file("b.txt", in: trip); let other = try file("other.MP4")
+        let m = try await model([trip.path], folders: true)
+        try await remove(m, "trip")
+        m.apply(); try await waitForIdle(m); m.undo(); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), ["a.txt", "b.txt"])
+        m.add([url(other)]); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), ["a.txt", "b.txt", "other.MP4"])
+        m.add([trip]); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), ["trip", "a.txt", "b.txt", "other.MP4"])
+    }
+    @MainActor func testRootIsForgottenOnceNothingItAddedRemains() async throws {
+        let trip = root.appendingPathComponent("trip"); let a = try file("a.txt", in: trip); let b = try file("b.txt", in: trip); let other = try file("other.MP4")
+        let m = try await model([trip.path], folders: true)
+        try await remove(m, "trip"); try await remove(m, "a.txt"); try await remove(m, "b.txt")
+        try FileManager.default.removeItem(atPath: a); try FileManager.default.removeItem(atPath: b); try FileManager.default.removeItem(at: trip)
+        m.add([url(other)]); try await waitForIdle(m)
+        XCTAssertEqual(m.rows.map(\.original), ["other.MP4"])
+        XCTAssertTrue(m.scanIssues.isEmpty, "A removed folder must not be reported as missing: \(m.message)")
+    }
+    @MainActor func testDroppingFullyRemovedClipAgainRestoresItsCompanions() async throws {
+        let f = try file(front); try file(rear)
+        let m = try await model([f], companions: true)
+        try await remove(m, rear)
+        m.add([url(f)]); try await waitForIdle(m)
+        XCTAssertEqual(m.rows.map(\.original), [front], "A removed companion stays removed while its clip is listed")
+        try await remove(m, front)
+        m.add([url(f)]); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), [front, rear])
+    }
 }
 #endif
