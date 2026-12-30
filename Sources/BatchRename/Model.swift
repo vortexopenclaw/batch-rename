@@ -74,6 +74,11 @@ struct Row: Identifiable {
     }
 }
 
+extension Entry {
+    /// `name` without its disk access (`URL` checks whether the path is a folder), for the main thread.
+    var listedName: String { (path as NSString).lastPathComponent }
+}
+
 /// A directory entry: its path plus the identity of the item there.
 struct EntryKey: Hashable {
     var path: String
@@ -394,7 +399,7 @@ struct PathMap {
         disabledTypes = []
         resetNotes(); refreshVisible(); preview()
     }
-    private static func type(of entry: Entry) -> String { (entry.name as NSString).pathExtension.lowercased() }
+    private static func type(of entry: Entry) -> String { (entry.listedName as NSString).pathExtension.lowercased() }
     private static func group(_ path: String, name: String? = nil) -> String {
         let path = path as NSString
         return path.deletingLastPathComponent + "/" + companionGroupKey(for: name ?? path.lastPathComponent)
@@ -520,16 +525,22 @@ struct PathMap {
     /// and reads only listed rows, so files completed elsewhere (a sleeping disk) cost nothing.
     /// Content edits must not make a previously completed directory entry pending.
     /// Move and undo validation still use the complete recorded identity.
-    nonisolated private static func completedKeys(_ completed: [String: Identity], scanned: [Entry], listed: [Entry]) -> Set<EntryKey> {
-        guard !completed.isEmpty else { return [] }
-        var keys = Set<EntryKey>()
+    /// Editors often save by replacing the file. A listed one replaced in its folder stays
+    /// completed; `replaced` holds its new details, so it is never renamed a second time.
+    nonisolated private static func completedKeys(_ completed: [String: Identity], scanned: [Entry], listed: [Entry]) -> (keys: Set<EntryKey>, replaced: [EntryKey: Entry]) {
+        guard !completed.isEmpty else { return ([], [:]) }
+        var keys = Set<EntryKey>(), replaced: [EntryKey: Entry] = [:]
         for entry in scanned where completed[entry.path]?.sameLocation(entry.identity) == true { keys.insert(EntryKey(entry)) }
         for row in listed where !keys.contains(EntryKey(row)) {
             guard let recorded = completed[row.path] else { continue }
             inspectionForTesting?(row.path)
-            if let entry = try? Entry(row.path), recorded.sameLocation(entry.identity) { keys.insert(EntryKey(entry)) }
+            guard let entry = try? Entry(row.path) else { continue }
+            if recorded.sameLocation(entry.identity) { keys.insert(EntryKey(entry)) }
+            else if !entry.identity.folder, entry.identity.kind == row.identity.kind, entry.parent.sameLocation(row.parent) {
+                keys.insert(EntryKey(entry)); replaced[EntryKey(row)] = entry
+            }
         }
-        return keys
+        return (keys, replaced)
     }
     /// Moves a completed path, and anything inside a completed folder, from one path to another.
     private func moveCompleted(from source: String, to destination: String, identity: Identity?) {
@@ -568,16 +579,23 @@ struct PathMap {
             let report = inventory.scanReport()
             let completed = (engine?.completedPaths ?? [:]).merging(session) { recorded, _ in recorded }
             let frozen = Self.completedKeys(completed, scanned: report.entries, listed: listed)
-            DispatchQueue.main.async { self.finishScan(report, frozen: frozen) }
+            DispatchQueue.main.async { self.finishScan(report, frozen: frozen.keys, replaced: frozen.replaced) }
         }
     }
-    private func finishScan(_ report: ScanReport, frozen: Set<EntryKey>) {
+    private func finishScan(_ report: ScanReport, frozen: Set<EntryKey>, replaced: [EntryKey: Entry]) {
         state = .idle
         if rebuildPending || !pendingURLs.isEmpty { rebuild(); return }
         // Missing roots must not fail every later scan.
         let missing = Set(report.missingRoots)
         inventory.roots.removeAll { missing.contains($0) }
-        var seen = Set<EntryKey>()
+        var seen = Set<EntryKey>(), rows = rows
+        for i in rows.indices where rows[i].done {
+            let old = key(rows[i].entry)
+            guard let entry = replaced[old] else { continue }
+            rows[i].entry = entry
+            usedNumbers[key(entry)] = usedNumbers.removeValue(forKey: old)
+            manualRank[key(entry)] = manualRank.removeValue(forKey: old)
+        }
         let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
         var previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
@@ -594,11 +612,11 @@ struct PathMap {
             if keepAutomatic.remove(old) != nil { keepAutomatic.insert(new) }
         }
         var scanned = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
-            Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.name, proposed: $0.name, automatic: $0.name, done: frozen.contains(key($0)))
+            Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.listedName, proposed: $0.listedName, automatic: $0.listedName, done: frozen.contains(key($0)))
         }
         for i in scanned.indices { scanned[i].added = i }
-        rows = scanned
-        selection.formIntersection(Set(rows.map(\.id)))
+        self.rows = scanned
+        selection.formIntersection(Set(scanned.map(\.id)))
         scanIssues = report.missingRoots.map { String(localized: "No longer exists: \($0)") } + report.issues
         scanNotes = []
         if !report.missingRoots.isEmpty { scanNotes.append(ModelText.missingRoots(report.missingRoots.count)) }
@@ -781,7 +799,7 @@ struct PathMap {
         var updated = remapped.rows
         for i in updated.indices where changed.contains(updated[i].id) {
             if let number = updated[i].number { usedNumbers[key(updated[i].entry)] = number }
-            updated[i].done = true; updated[i].proposed = updated[i].entry.name; updated[i].manual = false
+            updated[i].done = true; updated[i].proposed = updated[i].entry.listedName; updated[i].manual = false
             updated[i].problem = nil; updated[i].problemName = nil
         }
         rows = updated
