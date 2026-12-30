@@ -203,8 +203,11 @@ struct InstallPlan: Codable {
     @MainActor static func installFailed(_ path: String, error: Error) {
         var detail = error.localizedDescription
         if let plan = validatedPlan(path) {
-            detail += "\n\nYour update files are retained at \(plan.transaction.path). If previous.app exists, quit all Batch Rename windows before moving it back to \(plan.original.path)."
-            try? Data(detail.utf8).write(to: plan.transaction.appendingPathComponent("NEEDS-RECOVERY.txt"), options: .atomic)
+            // Without previous.app nothing was replaced, so there is nothing to recover.
+            if UpdateTransactions.hasBackup(plan.transaction) {
+                detail += "\n\nYour previous version is saved in \(plan.transaction.path). To restore it, quit all Batch Rename windows, then move previous.app back to \(plan.original.path)."
+                UpdateTransactions.recordRecovery(detail, in: plan.transaction)
+            }
             // replace() restores on launch failure. Only reopen a verified original, never the candidate or helper arguments.
             if let expected = try? Data(contentsOf: plan.transaction.appendingPathComponent("original-info.plist")),
                let actual = try? Data(contentsOf: plan.original.appendingPathComponent("Contents/Info.plist")), expected == actual,
@@ -221,7 +224,7 @@ struct InstallPlan: Codable {
         if fixtureJournal != nil { return }
         let alert = NSAlert(); alert.messageText = "Update needs attention"; alert.informativeText = detail
         alert.addButton(withTitle: "OK")
-        if validatedPlan(path) != nil { alert.addButton(withTitle: "Show Recovery Files") }
+        if let plan = validatedPlan(path), UpdateTransactions.hasBackup(plan.transaction) { alert.addButton(withTitle: "Show Recovery Files") }
         if alert.runModal() == .alertSecondButtonReturn, let plan = validatedPlan(path) {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: plan.transaction.path)
         }

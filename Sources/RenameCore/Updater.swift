@@ -191,6 +191,15 @@ public enum UpdateTransactions {
         }
     }
     static func needsRecovery(_ directory: URL) -> Bool { FileManager.default.fileExists(atPath: directory.appendingPathComponent(recoveryMarker).path) }
+    /// The original app was moved aside, so something was replaced. Any doubt counts as a backup.
+    public static func hasBackup(_ directory: URL) -> Bool { !isMissing(directory.appendingPathComponent("previous.app")) }
+    static func isMissing(_ url: URL) -> Bool { var metadata = stat(); return lstat(url.path, &metadata) != 0 && errno == ENOENT }
+    /// Records that the user may have to restore the previous app.
+    @discardableResult
+    public static func recordRecovery(_ notice: String, in transaction: URL) -> Bool {
+        guard hasBackup(transaction) else { return false }
+        return (try? Data(notice.utf8).write(to: transaction.appendingPathComponent(recoveryMarker), options: .atomic)) != nil
+    }
     /// After a healthy launch: keep the acknowledged transaction with the highest manifest build, and
     /// any whose manifest matches the app now at `original` (its backup is the only rollback), removing
     /// their downloads and staging. Order never depends on file dates, which clock skew can corrupt.
@@ -213,17 +222,19 @@ public enum UpdateTransactions {
         }
     }
     /// Clears the recovery marker when the running app is the acknowledged result of that transaction
-    /// (for example, the helper timed out before a slow but successful startup acknowledged).
+    /// (for example, the helper timed out before a slow but successful startup acknowledged), or when
+    /// nothing was replaced. Versions through 0.1.4 also wrote the marker in that second case.
     public static func clearResolvedRecovery(original: URL, runningVersion: String?, runningBuild: String?) {
         for (directory, record) in records(original: original) where needsRecovery(directory) {
-            guard UpdateHealth.confirmed(at: directory, token: record.token),
-                  UpdatePolicy.sameVersion(record.manifest.version, runningVersion), record.manifest.build == runningBuild else { continue }
+            let isResult = UpdateHealth.confirmed(at: directory, token: record.token)
+                && UpdatePolicy.sameVersion(record.manifest.version, runningVersion) && record.manifest.build == runningBuild
+            guard isResult || !hasBackup(directory) else { continue }
             try? FileManager.default.removeItem(at: directory.appendingPathComponent(recoveryMarker))
         }
     }
     public static func recoveryNotices(original: URL) -> [(transaction: URL, notice: String)] {
         records(original: original).compactMap { directory, _ in
-            guard let notice = try? String(contentsOf: directory.appendingPathComponent(recoveryMarker), encoding: .utf8) else { return nil }
+            guard hasBackup(directory), let notice = try? String(contentsOf: directory.appendingPathComponent(recoveryMarker), encoding: .utf8) else { return nil }
             return (directory, notice)
         }
     }

@@ -173,6 +173,26 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.transaction.lastPathComponent), [otherVersion.lastPathComponent])
         XCTAssertThrowsError(try UpdateTransactions.dismissRecovery(root, original: original), "only update transactions")
     }
+    func testRecoveryNoticeRequiresAReplacedApp() throws {
+        let install = try root(), original = install.appendingPathComponent("Batch Rename.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: original, withIntermediateDirectories: true)
+        // As 0.1.4 leaves it after failing before the replacement.
+        let nothingReplaced = try makeTransaction(in: install, original: original, acknowledged: false, recovery: true)
+        try FileManager.default.removeItem(at: nothingReplaced.appendingPathComponent("previous.app"))
+        let replaced = try makeTransaction(in: install, original: original, acknowledged: false, recovery: true)
+        let otherApp = try makeTransaction(in: install, original: install.appendingPathComponent("Other.app"), acknowledged: false, recovery: true)
+        try FileManager.default.removeItem(at: otherApp.appendingPathComponent("previous.app"))
+        XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.transaction.lastPathComponent), [replaced.lastPathComponent], "never asks to recover an app that was not replaced")
+        UpdateTransactions.clearResolvedRecovery(original: original, runningVersion: "9.9.9", runningBuild: "99")
+        XCTAssertFalse(contents(nothingReplaced).contains("NEEDS-RECOVERY.txt"))
+        XCTAssertTrue(contents(replaced).isSuperset(of: ["NEEDS-RECOVERY.txt", "previous.app"]))
+        XCTAssertTrue(contents(otherApp).contains("NEEDS-RECOVERY.txt"), "another app's transaction is untouched")
+        // New failures follow the same rule.
+        XCTAssertFalse(UpdateTransactions.recordRecovery("notice", in: nothingReplaced))
+        XCTAssertFalse(contents(nothingReplaced).contains("NEEDS-RECOVERY.txt"))
+        XCTAssertTrue(UpdateTransactions.recordRecovery("notice", in: replaced))
+        XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.notice), ["notice"])
+    }
     func testStreamingDownloadIsOwnerOnlyHashedAndBounded() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
         let fetcher = UpdateFetcher(userAgent: fixtureUserAgent), root = try root()
