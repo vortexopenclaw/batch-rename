@@ -270,7 +270,7 @@ final class EngineProgressHistoryTests: ScratchTestCase {
         XCTAssertEqual(e.history.map(\.id), [ids[2]])
         XCTAssertThrowsError(try e.undo(through: UUID()))
     }
-    func testUndoThroughStopsAtFirstFailure() throws {
+    func testUndoThroughContinuesPastFailure() throws {
         let a = try file("a.txt"), b = try file("b.txt"), c = try file("c.txt")
         var e: Engine? = try engine()
         for path in [a, b, c] { try e!.apply(Planner.plan([Entry(path)], operation: operation("X"))) }
@@ -278,11 +278,14 @@ final class EngineProgressHistoryTests: ScratchTestCase {
         guard ids.count == 3 else { return XCTFail("history") }
         let handle = try FileHandle(forWritingTo: root.appendingPathComponent("bX.txt"))
         try handle.write(contentsOf: Data("edited".utf8)); try handle.close()
-        XCTAssertThrowsError(try e!.undo(through: ids[2]))
-        XCTAssertTrue(exists(c)); XCTAssertFalse(exists(b)); XCTAssertFalse(exists(a))
-        XCTAssertEqual(e!.history.map(\.id), [ids[1], ids[2]])
+        let outcome = try e!.undo(through: ids[2])
+        XCTAssertEqual(outcome.renamed, 2); XCTAssertEqual(outcome.total, 3)
+        XCTAssertEqual(outcome.skipped.map(\.path), [root.appendingPathComponent("bX.txt").path])
+        XCTAssertTrue(exists(c)); XCTAssertFalse(exists(b)); XCTAssertTrue(exists(a))
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("bX.txt"), encoding: .utf8), "edited")
+        XCTAssertEqual(e!.history.map(\.id), [ids[1]])
         e = nil
-        XCTAssertEqual(try engine().history.map(\.id), [ids[1], ids[2]])
+        XCTAssertEqual(try engine().history.map(\.id), [ids[1]])
     }
 }
 

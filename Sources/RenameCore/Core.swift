@@ -464,11 +464,15 @@ public struct Step: Codable {
     public var volume: String? = nil
     /// An undo of this step was started and its result is not confirmed yet.
     public var undoing: Bool? = nil
+    /// The item no longer exists, so undo gave up on it.
+    public var abandoned: Bool? = nil
     /// The rename is confirmed and still in effect.
-    public var applied: Bool { done && !undone && undoing != true }
+    public var applied: Bool { !finished && done && undoing != true }
     /// An interrupted rename or undo whose result could not be confirmed yet.
-    public var unresolved: Bool { !undone && (!done || undoing == true) }
-    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, volume, undoing }
+    public var unresolved: Bool { !finished && (!done || undoing == true) }
+    /// Nothing is left to undo or settle.
+    var finished: Bool { undone || abandoned == true }
+    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, volume, undoing, abandoned }
 }
 extension Step {
     public init(from decoder: Decoder) throws {
@@ -486,6 +490,7 @@ extension Step {
         reserved = try c.decodeIfPresent(Identity.self, forKey: .reserved)
         volume = try c.decodeIfPresent(String.self, forKey: .volume)
         undoing = try c.decodeIfPresent(Bool.self, forKey: .undoing)
+        abandoned = try c.decodeIfPresent(Bool.self, forKey: .abandoned)
     }
 }
 /// Snapshot format. Version 1 stays readable by 0.1.x: fields are only ever added as optional.
@@ -504,21 +509,35 @@ enum LogRecord: Codable {
     case recovery(String)
     case reserved(UUID, Identity?)
     case undoingStep(UUID, Bool)
+    case abandoned(UUID)
 }
 /// Why a move did not complete.
 struct MoveFailure: LocalizedError {
     /// The move may have happened: only a later look at both names can tell.
     var uncertain = false
+    /// The folder is there and the item is not.
+    var missing = false
     let message: String
     var errorDescription: String? { message }
-    init(_ message: String, uncertain: Bool = false) { self.message = message; self.uncertain = uncertain }
+    init(_ message: String, uncertain: Bool = false, missing: Bool = false) { self.message = message; self.uncertain = uncertain; self.missing = missing }
+}
+/// An item undo could not restore.
+public struct SkippedItem: Equatable, Sendable {
+    /// Where the item was expected.
+    public var path: String
+    public var reason: String
+    /// The item no longer exists there, so undo will not try it again.
+    public var missing: Bool
+    public init(path: String, reason: String, missing: Bool) { self.path = path; self.reason = reason; self.missing = missing }
 }
 public struct ApplyOutcome: Equatable, Sendable {
     /// User items completed (a case-only rename counts once).
     public var renamed: Int
     public var total: Int
     public var cancelled: Bool
-    public init(renamed: Int, total: Int, cancelled: Bool) { self.renamed = renamed; self.total = total; self.cancelled = cancelled }
+    /// Items undo left where they are.
+    public var skipped: [SkippedItem]
+    public init(renamed: Int, total: Int, cancelled: Bool, skipped: [SkippedItem] = []) { self.renamed = renamed; self.total = total; self.cancelled = cancelled; self.skipped = skipped }
 }
 public struct BatchSummary: Identifiable {
     public let id: UUID
@@ -539,6 +558,7 @@ public final class Engine {
     private var lockFD: Int32 = -1
     private var logFD: Int32 = -1
     private var replayedLog = false
+    private var launching = true
     private var generation = UUID()
     private var volumes: [Int32: String?] = [:]
     // Internal deterministic test seam, after the final identity check
@@ -571,7 +591,7 @@ public final class Engine {
         return paths.mapValues { item in item.volume.flatMap { devices[$0] }.map { item.identity.onDevice($0) } ?? item.identity }
     }
     public var canUndo: Bool { journal.steps.contains(where: \.applied) }
-    /// Newest first.
+    /// Batches with renames in effect, newest first.
     public var history: [BatchSummary] {
         var order: [UUID] = [], members: [UUID: [Step]] = [:]
         for step in journal.steps {
@@ -579,14 +599,15 @@ public final class Engine {
             members[step.batch, default: []].append(step)
         }
         let name = { (path: String) in (path as NSString).lastPathComponent }
-        return order.reversed().map { batch in
+        return order.reversed().compactMap { batch in
             let steps = members[batch]!
+            guard steps.contains(where: \.applied) else { return nil }
             let items = steps.filter { $0.done && !Self.isTemporary($0.destination) }
             let examples = items.prefix(3).map { step -> (from: String, to: String) in
                 let origin = Self.isTemporary(step.source) ? (steps.first { $0.destination == step.source }?.source ?? step.source) : step.source
                 return (from: name(origin), to: name(step.destination))
             }
-            return BatchSummary(id: batch, date: steps.first?.date, count: items.count, examples: examples, applied: steps.contains(where: \.applied))
+            return BatchSummary(id: batch, date: steps.first?.date, count: items.count, examples: examples, applied: true)
         }
     }
     public init(journalURL: URL) throws {
@@ -606,6 +627,7 @@ public final class Engine {
             // An unresolved step stays in the journal and is looked at again before later work.
             try? reconcile()
             try compact()
+            launching = false
         } catch {
             if logFD >= 0 { close(logFD); logFD = -1 }
             close(lockFD); lockFD = -1
@@ -699,6 +721,8 @@ public final class Engine {
         case .recovery(let reason): journal.recoveryRequired = reason
         case .reserved(let id, let placeholder):
             if let i = positions[id] { journal.steps[i].reserved = placeholder }
+        case .abandoned(let id):
+            if let i = positions[id] { journal.steps[i].abandoned = true }
         case .undoingStep(let id, let value):
             if let i = positions[id] {
                 journal.steps[i].undoing = value ? true : nil
@@ -753,16 +777,18 @@ public final class Engine {
         replayedLog = false
         generation = UUID()
     }
-    /// Drops fully undone batches and keeps the newest `maxBatches`.
+    /// Drops finished batches and keeps the newest `maxBatches`. Callers take a step that
+    /// disappears during a session as undone, so abandoned ones only go at launch.
     private func prune() {
-        var order: [UUID] = [], live: [UUID: Bool] = [:]
+        var order: [UUID] = [], live: [UUID: Bool] = [:], abandoned = Set<UUID>()
         for step in journal.steps {
             if live[step.batch] == nil { order.append(step.batch) }
-            live[step.batch] = (live[step.batch] ?? false) || !step.undone
+            live[step.batch] = (live[step.batch] ?? false) || !step.finished
+            if step.abandoned == true && !launching { abandoned.insert(step.batch) }
         }
         // Never drop a batch whose case hop is still stranded at a temporary name.
         let stranded = journal.steps.indices.filter(isStrandedHop).map { journal.steps[$0].batch }
-        let keep = Set(order.filter { live[$0]! }.suffix(Self.maxBatches)).union(stranded)
+        let keep = Set(order.filter { live[$0]! }.suffix(Self.maxBatches)).union(stranded).union(abandoned)
         guard keep.count < order.count else { return }
         journal.steps.removeAll { !keep.contains($0.batch) }
         rebuildPositions()
@@ -818,7 +844,12 @@ public final class Engine {
         for i in journal.steps.indices where journal.steps[i].unresolved { try resolve(i) }
         // A first case-change hop without its completed follow-up returns to the original name.
         // A failure keeps the hop in history so the next attempt or Undo can retry it.
-        for i in journal.steps.indices where isStrandedHop(i) { try? undoStep(i) }
+        for i in journal.steps.indices where isStrandedHop(i) { recoverHop(i) }
+    }
+    /// Ends a public call. A check that failed for a moment may already be possible now.
+    private func finish() {
+        if journal.steps.contains(where: \.unresolved) { try? reconcile() }
+        try? compact()
     }
     private func resolve(_ i: Int) throws {
         let s = journal.steps[i]
@@ -845,7 +876,7 @@ public final class Engine {
         let s = journal.steps[i]
         guard s.applied && Self.isTemporary(s.destination) else { return false }
         // An unresolved follow-up may have moved the item on.
-        return !journal.steps.contains(where: { $0.batch == s.batch && $0.source == s.destination && !$0.undone })
+        return !journal.steps.contains(where: { $0.batch == s.batch && $0.source == s.destination && !$0.finished })
     }
     /// FAT and exFAT invent a new inode for an empty file at every mount. The journaled name,
     /// emptiness, and creation and modification times still identify the one made here.
@@ -886,6 +917,11 @@ public final class Engine {
             let move = Move(parent: parent, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
                             exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent))
             try checkSource(move, s, undo: undo)
+            var occupant = stat()
+            // Equivalent spellings always go through a temporary hop, so any entry is in the way.
+            guard fstatat(parent.fd, move.destinationName, &occupant, AT_SYMLINK_NOFOLLOW) != 0 else {
+                throw MoveFailure("An item named “\(move.destinationName)” already exists: \(destination)")
+            }
             return move
         } catch { close(parent.fd); throw error }
     }
@@ -895,9 +931,17 @@ public final class Engine {
     }
     private func checkSource(_ m: Move, _ s: Step, undo: Bool) throws {
         var current = stat()
-        guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw MoveFailure("Cannot find \(m.source): \(errnoText(errno))") }
+        guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0 else {
+            let code = errno
+            // Only a folder that is still in place proves that the item is gone.
+            guard code == ENOENT, let again = try? openParent(s) else { throw MoveFailure("Cannot inspect \(m.source): \(errnoText(code))") }
+            close(again.fd)
+            throw MoveFailure("This item no longer exists: \(m.source)", missing: true)
+        }
         let id = m.parent.identity(current)
-        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id == s.identity else { throw MoveFailure("The file changed: \(m.source)") }
+        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id == s.identity else {
+            throw MoveFailure(id.sameLocation(s.identity) ? "The file changed: \(m.source)" : "A different item is now at \(m.source)")
+        }
     }
     /// Returns the identity seen at the new name, which can have newer content.
     private func perform(_ m: Move, _ s: Step, undo: Bool) throws -> Identity {
@@ -989,6 +1033,10 @@ public final class Engine {
         try record(.done(step.id, observed == identity ? nil : observed))
         return (step.id, observed)
     }
+    /// Returns an item to its visible name. One retry covers a passing failure.
+    private func recoverHop(_ i: Int) {
+        do { try undoStep(i) } catch { if journal.steps[i].applied { try? undoStep(i) } }
+    }
     private func undoStep(_ i: Int) throws {
         let step = journal.steps[i]
         // Nothing is journaled unless the undo can start.
@@ -1028,7 +1076,7 @@ public final class Engine {
                 }
             }
         }
-        defer { try? compact() }
+        defer { finish() }
         try reconcile()
         let batch = UUID(), date = Date()
         var renamed = 0
@@ -1045,7 +1093,7 @@ public final class Engine {
                 do { try execute(temporary, item.destination, hop.identity, item.entry.parent, batch, date) }
                 catch {
                     // Never strand the item under the temporary name.
-                    if let i = positions[hop.id], isStrandedHop(i) { try? undoStep(i) }
+                    if let i = positions[hop.id], isStrandedHop(i) { recoverHop(i) }
                     throw error
                 }
             } else { try execute(item.entry.path, item.destination, item.entry.identity, item.entry.parent, batch, date) }
@@ -1054,34 +1102,75 @@ public final class Engine {
         }
         return ApplyOutcome(renamed: renamed, total: plan.count, cancelled: false)
     }
-    /// Undoes the newest batch that still has renames in effect.
+    /// Undoes the newest batch that still has renames in effect. Throws the first reason when
+    /// nothing in it could be restored or given up as missing.
     @discardableResult
     public func undo(progress: ((Int, Int) -> Void)? = nil) throws -> ApplyOutcome {
-        defer { try? compact() }
+        defer { finish() }
         try reconcile()
         guard let batch = journal.steps.last(where: \.applied)?.batch else { return ApplyOutcome(renamed: 0, total: 0, cancelled: false) }
-        return try undo(through: batch, progress: progress)
+        let outcome = try restore([batch], progress: progress)
+        if outcome.renamed == 0, let first = outcome.skipped.first, !outcome.skipped.contains(where: \.missing) { throw RenameError(first.reason) }
+        return outcome
     }
-    /// Undoes every newer applied batch, then `batchID`, stopping at the first failure.
+    /// Undoes every newer applied batch, then `batchID`, continuing past items it cannot restore.
     @discardableResult
     public func undo(through batchID: UUID, progress: ((Int, Int) -> Void)? = nil) throws -> ApplyOutcome {
-        defer { try? compact() }
+        defer { finish() }
         try reconcile()
-        let applied = history.filter(\.applied).map(\.id)
+        let applied = history.map(\.id)
         guard let position = applied.firstIndex(of: batchID) else { throw RenameError("That batch is no longer in undo history.") }
-        let targets = Array(applied[...position])
+        return try restore(Array(applied[...position]), progress: progress)
+    }
+    /// Throws only when the journal cannot be written.
+    private func restore(_ targets: [UUID], progress: ((Int, Int) -> Void)?) throws -> ApplyOutcome {
         let targetSet = Set(targets)
         let total = journal.steps.filter { targetSet.contains($0.batch) && $0.applied && !Self.isTemporary($0.source) }.count
-        var restored = 0
+        var outcome = ApplyOutcome(renamed: 0, total: total, cancelled: false)
+        var skippedHops: [String: Bool] = [:] // Temporary names of reported case changes, and whether the item is missing.
+        var movesByItem: [String: [Int]]?
+        let itemKey = { (i: Identity) in "\(i.inode)|\(i.birth)|\(i.nanos)|\(i.kind)" }
         progress?(0, total)
         for batch in targets {
             // Restore ancestors before children within each batch.
             for i in journal.steps.indices.reversed() where journal.steps[i].batch == batch && journal.steps[i].applied {
-                try undoStep(i)
-                if !Self.isTemporary(journal.steps[i].source) { restored += 1; progress?(restored, total) }
+                let step = journal.steps[i]
+                // The original name can be another spelling of the current one, so a case change
+                // is settled by its second hop alone.
+                if let missing = skippedHops[step.destination] {
+                    if missing { try record(.abandoned(step.id)) }
+                    continue
+                }
+                var failure: MoveFailure?
+                do {
+                    do { try undoStep(i) }
+                    // Do not leave the item under its temporary name because of a passing failure.
+                    catch is MoveFailure where Self.isTemporary(step.destination) && journal.steps[i].applied { try undoStep(i) }
+                } catch let error as MoveFailure { failure = error }
+                if var problem = failure, problem.missing {
+                    if isAtSource(step) { try record(.undone(step.id)); failure = nil } // Someone already renamed it back.
+                    else {
+                        if movesByItem == nil { movesByItem = Dictionary(grouping: journal.steps.indices, by: { itemKey(journal.steps[$0].identity) }) }
+                        if movesByItem![itemKey(step.identity)]!.contains(where: { $0 > i && !journal.steps[$0].finished }) {
+                            problem = MoveFailure("A later rename of this item was not undone: \(step.destination)")
+                        } else { try record(.abandoned(step.id)) }
+                        failure = problem
+                    }
+                }
+                if let failure {
+                    let path = Self.isTemporary(step.destination) ? step.source : step.destination
+                    outcome.skipped.append(SkippedItem(path: path, reason: failure.message, missing: failure.missing))
+                    if Self.isTemporary(step.source) { skippedHops[step.source] = failure.missing }
+                } else if !Self.isTemporary(step.source) { outcome.renamed += 1; progress?(outcome.renamed, total) }
             }
         }
-        return ApplyOutcome(renamed: restored, total: total, cancelled: false)
+        return outcome
+    }
+    private func isAtSource(_ step: Step) -> Bool {
+        guard let parent = try? openParent(step) else { return false }
+        defer { close(parent.fd) }
+        if case .item = look(step.source, in: parent) { return true }
+        return false
     }
 }
 
