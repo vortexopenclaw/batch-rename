@@ -9,6 +9,15 @@ final class AppReviewTests: ScratchTestCase {
         try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_700_000_000 + seconds)], ofItemAtPath: url.path)
         return url
     }
+    /// Unix system calls made by this process so far.
+    private func systemCalls() -> Int {
+        var info = task_events_info(), count = mach_msg_type_number_t(MemoryLayout<task_events_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_EVENTS_INFO), $0, &count) }
+        }
+        XCTAssertEqual(result, KERN_SUCCESS)
+        return Int(info.syscalls_unix)
+    }
 
     /// Markup and most editors save by replacing the file. A finished screenshot must not be numbered again.
     @MainActor func testCompletedFileSavedByAnEditorKeepsItsNumber() async throws {
@@ -31,6 +40,18 @@ final class AppReviewTests: ScratchTestCase {
         // Clearing the list and dropping the file again is an explicit request to rename it.
         m.clear(); m.add([first]); try await waitForIdle(m)
         XCTAssertEqual(m.rows.map(\.done), [false])
+    }
+
+    /// The preview runs on the main thread, where a sleeping or remote disk would stall typing.
+    @MainActor func testPreviewAndSortingDoNotReadTheDisk() async throws {
+        let m = makeModel(journalURL); m.operation.action = .number; m.operation.text = "N"
+        m.add(try (0..<300).map { try shot("s\($0 * 7 % 300).png", 0) }); try await waitForIdle(m)
+        XCTAssertEqual(m.rows.count, 300)
+        for (label, change) in [("typing", { m.operation.text = "New" }), ("sorting", { m.listOrder = .nameReversed })] as [(String, () -> Void)] {
+            let before = systemCalls(); change(); let calls = systemCalls() - before
+            XCTAssertLessThan(calls, 100, label)
+            try await waitForIdle(m)
+        }
     }
 }
 #endif

@@ -132,7 +132,7 @@ enum ListOrder: String, CaseIterable {
     /// Ties fall back to Finder-style name order (2 before 10), then the path, so numbering is repeatable.
     func precedes(_ a: Entry, _ b: Entry) -> Bool {
         func byName(_ x: Entry, _ y: Entry) -> Bool {
-            let order = x.name.localizedStandardCompare(y.name)
+            let order = x.listedName.localizedStandardCompare(y.listedName)
             return order == .orderedSame ? x.path < y.path : order == .orderedAscending
         }
         func byDate(_ x: (Int64, Int64), _ y: (Int64, Int64), newest: Bool) -> Bool {

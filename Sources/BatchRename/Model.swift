@@ -74,6 +74,11 @@ struct Row: Identifiable {
     }
 }
 
+extension Entry {
+    /// `name` without its disk access (`URL` checks whether the path is a folder), for the main thread.
+    var listedName: String { (path as NSString).lastPathComponent }
+}
+
 /// A directory entry: its path plus the identity of the item there.
 struct EntryKey: Hashable {
     var path: String
@@ -394,7 +399,7 @@ struct PathMap {
         disabledTypes = []
         resetNotes(); refreshVisible(); preview()
     }
-    private static func type(of entry: Entry) -> String { (entry.name as NSString).pathExtension.lowercased() }
+    private static func type(of entry: Entry) -> String { (entry.listedName as NSString).pathExtension.lowercased() }
     private static func group(_ path: String, name: String? = nil) -> String {
         let path = path as NSString
         return path.deletingLastPathComponent + "/" + companionGroupKey(for: name ?? path.lastPathComponent)
@@ -607,7 +612,7 @@ struct PathMap {
             if keepAutomatic.remove(old) != nil { keepAutomatic.insert(new) }
         }
         var scanned = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
-            Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.name, proposed: $0.name, automatic: $0.name, done: frozen.contains(key($0)))
+            Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.listedName, proposed: $0.listedName, automatic: $0.listedName, done: frozen.contains(key($0)))
         }
         for i in scanned.indices { scanned[i].added = i }
         self.rows = scanned
@@ -794,7 +799,7 @@ struct PathMap {
         var updated = remapped.rows
         for i in updated.indices where changed.contains(updated[i].id) {
             if let number = updated[i].number { usedNumbers[key(updated[i].entry)] = number }
-            updated[i].done = true; updated[i].proposed = updated[i].entry.name; updated[i].manual = false
+            updated[i].done = true; updated[i].proposed = updated[i].entry.listedName; updated[i].manual = false
             updated[i].problem = nil; updated[i].problemName = nil
         }
         rows = updated
