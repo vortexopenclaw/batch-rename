@@ -148,7 +148,7 @@ private struct Sidebar: View {
                 }.font(.system(size: 12)).fixedSize(horizontal: true, vertical: false)
                 Toggle("Companion files", isOn: $model.companions)
                     .font(.system(size: 12))
-                    .help("Also adds rear or interior clips and sidecar files (.LRV, .THM, .SRT, .GPX) that share a clip's name.")
+                    .help("Also adds rear or interior videos, camera sidecars (such as .LRV, .THM, .SRT, and .GPX), and .JPG stills that share a clip's name.")
             }
             .toggleStyle(.checkbox)
             .fixedSize(horizontal: false, vertical: true)

@@ -247,6 +247,7 @@ struct PreviewTable: NSViewRepresentable {
         if coordinator.version != model.rowsVersion {
             coordinator.version = model.rowsVersion
             table.reloadData()
+            coordinator.moveEditorToItsRow(in: table)
         }
         let rows = model.visibleRows
         let wanted = IndexSet(rows.indices.filter { model.selection.contains(rows[$0].id) })
@@ -300,9 +301,12 @@ struct PreviewTable: NSViewRepresentable {
         /// Edits the New Name cell in place. Return commits, Escape cancels.
         func beginEditing(row index: Int, in table: NSTableView) {
             editableTable = table
+            guard !model.controlsLocked, model.visibleRows.indices.contains(index), !model.visibleRows[index].done else { return }
+            // Moving to another row saves an open edit, which can change names and row order.
+            let id = model.visibleRows[index].id
+            endEditing(commit: true)
             let rows = model.visibleRows
-            guard !model.controlsLocked, index >= 0, index < rows.count, !rows[index].done else { return }
-            endEditing(commit: false)
+            guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
             let field = NSTextField(frame: table.frameOfCell(atColumn: 1, row: index))
             field.font = .systemFont(ofSize: 13)
             field.stringValue = rows[index].proposed
@@ -318,6 +322,14 @@ struct PreviewTable: NSViewRepresentable {
                 let stem = CompanionEdit.split(field.stringValue).stem
                 text.selectedRange = NSRange(location: 0, length: rows[index].entry.identity.folder ? (field.stringValue as NSString).length : (stem as NSString).length)
             }
+        }
+        /// Rows can be added, hidden, or reordered above the row being edited.
+        func moveEditorToItsRow(in table: NSTableView) {
+            guard let editor, let index = model.visibleRows.firstIndex(where: { $0.id == editingID }) else { return }
+            let frame = table.frameOfCell(atColumn: 1, row: index)
+            guard editor.frame != frame else { return }
+            editor.frame = frame
+            table.scrollRowToVisible(index)
         }
         func endEditing(commit: Bool) {
             guard let field = editor, let id = editingID else { return }
