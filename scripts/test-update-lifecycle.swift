@@ -46,7 +46,12 @@ func fixture(_ mode: String) throws {
     try fm.copyItem(at: app, to: candidate)
     let info = candidate.appendingPathComponent("Contents/Info.plist")
     var plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: info), format: nil) as! [String: Any]
-    plist["CFBundleShortVersionString"] = "0.1.1"; plist["CFBundleVersion"] = "2"
+    // The candidate must always be newer than the app under test, or the policy rejects it.
+    guard let originalVersion = plist["CFBundleShortVersionString"] as? String, var parts = UpdatePolicy.version(originalVersion),
+          let originalBuild = (plist["CFBundleVersion"] as? String).flatMap({ Int($0) }) else { throw RenameError("Info.plist has no usable version or build") }
+    parts[2] += 1
+    let candidateVersion = parts.map(String.init).joined(separator: ".")
+    plist["CFBundleShortVersionString"] = candidateVersion; plist["CFBundleVersion"] = String(originalBuild + 1)
     try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: info)
     if mode == "startup-failure" {
         let bad = dir.appendingPathComponent("bad-journal.json")
@@ -115,7 +120,7 @@ func fixture(_ mode: String) throws {
         guard helper.terminationStatus != 0, fm.fileExists(atPath: transaction.appendingPathComponent("NEEDS-RECOVERY.txt").path), !UpdateHealth.confirmed(at: transaction, token: token) else { throw RenameError("Failure recovery notice missing: \(log.path)") }
         if mode == "launch-failure" {
             let restored = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")), format: nil) as! [String: Any]
-            guard restored["CFBundleShortVersionString"] as? String == "0.1.0" else { throw RenameError("Original not restored") }
+            guard restored["CFBundleShortVersionString"] as? String == originalVersion else { throw RenameError("Original not restored") }
             try wait(10) { !instances(app).isEmpty }
         } else {
             guard fm.fileExists(atPath: transaction.appendingPathComponent("previous.app").path) else { throw RenameError("Startup failure lost backup") }
@@ -123,7 +128,7 @@ func fixture(_ mode: String) throws {
     }
     if mode == "startup-failure" {
         try wait(10, "unhealthy candidate startup report") {
-            instances(app).contains { report($0.processIdentifier)?["healthy"] as? Bool == false && report($0.processIdentifier)?["version"] as? String == "0.1.1" }
+            instances(app).contains { report($0.processIdentifier)?["healthy"] as? Bool == false && report($0.processIdentifier)?["version"] as? String == candidateVersion }
         }
     }
     print("PASS \(mode): helper exit \(helper.terminationStatus), isolated journal, background launch")
