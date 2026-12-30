@@ -6,10 +6,15 @@
 <key>CFBundleDisplayName</key><string>Batch Rename</string>
 <key>CFBundleExecutable</key><string>BatchRename</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.5</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.1.6</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSNetworkVolumesUsageDescription</key><string>Batch Rename needs access to rename the files you add from a NAS or other network volume.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>Batch Rename needs access to rename the files you add from memory cards and external drives.</string>
+<key>NSDesktopFolderUsageDescription</key><string>Batch Rename needs access to rename the files you add from your Desktop.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>Batch Rename needs access to rename the files you add from your Documents folder.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>Batch Rename needs access to rename the files you add from your Downloads folder.</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Files and folders</string><key>CFBundleTypeRole</key><string>Editor</string><key>LSHandlerRank</key><string>Alternate</string><key>LSItemContentTypes</key><array><string>public.item</string><string>public.folder</string></array></dict></array>
 </dict></plist>

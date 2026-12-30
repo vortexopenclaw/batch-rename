@@ -69,6 +69,14 @@ enum ModelText {
     static func missingRoots(_ n: Int) -> String {
         n == 1 ? String(localized: "Skipped 1 item that no longer exists.") : String(localized: "Skipped \(number(n)) items that no longer exist.")
     }
+    /// Items that exist but could not be opened. macOS reports its own privacy blocks as EPERM.
+    static func blocked(_ n: Int, code: Int32) -> String {
+        let count = items(n)
+        if code == EPERM {
+            return String(localized: "macOS blocked access to \(count). Allow Batch Rename in System Settings > Privacy & Security > Files & Folders, then add \(n == 1 ? "it" : "them") again.")
+        }
+        return String(localized: "\(count) couldn't be opened: \(String(cString: strerror(code))).")
+    }
     static func unreadable(_ n: Int) -> String {
         n == 1 ? String(localized: "1 item couldn't be read.") : String(localized: "\(number(n)) items couldn't be read.")
     }

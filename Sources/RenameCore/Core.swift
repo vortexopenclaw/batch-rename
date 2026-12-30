@@ -3,7 +3,9 @@ import Darwin
 
 public struct RenameError: LocalizedError {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    /// The system error behind it, or 0.
+    public let code: Int32
+    public init(_ message: String, code: Int32 = 0) { self.message = message; self.code = code }
     public var errorDescription: String? { message }
 }
 public enum Action: String, CaseIterable, Codable { case append = "Add text to end", prepend = "Add text to beginning", replace = "Find & replace", number = "Rename and number" }
@@ -18,6 +20,34 @@ public struct NamePreview {
 }
 
 func errnoText(_ code: Int32) -> String { String(cString: strerror(code)) }
+
+/// What the engine needs to know about the volume holding a folder.
+struct VolumeFacts {
+    var type = "", source = "", network = false
+    var fat: Bool { type == "msdos" || type == "exfat" }
+    init(_ folder: String) { var fs = statfs(); self.init(statfs(folder, &fs) == 0 ? fs : nil) }
+    init(fd: Int32) { var fs = statfs(); self.init(fstatfs(fd, &fs) == 0 ? fs : nil) }
+    private init(_ facts: statfs?) {
+        guard var fs = facts else { return }
+        func text<T>(_ field: inout T) -> String {
+            withUnsafeBytes(of: &field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        }
+        type = text(&fs.f_fstypename); source = text(&fs.f_mntfromname)
+        network = fs.f_flags & UInt32(MNT_LOCAL) == 0
+    }
+    /// Names a network share across reconnects, which change its device number and mount folder.
+    /// The account name is left out.
+    var shareID: String? {
+        guard network, !source.isEmpty else { return nil }
+        var share = source.lowercased()
+        if let scheme = share.range(of: "//") { share = String(share[scheme.upperBound...]) }
+        let slash = share.firstIndex(of: "/") ?? share.endIndex
+        var host = String(share[..<slash])
+        if let at = host.lastIndex(of: "@") { host = String(host[host.index(after: at)...]) }
+        for ending in [".", "._smb._tcp.local", "._afpovertcp._tcp.local", ".local"] where host.hasSuffix(ending) { host.removeLast(ending.count) }
+        return "\(type)://\(host)\(share[slash...])"
+    }
+}
 
 /// Name equivalence used by case-insensitive APFS, HFS+, and exFAT lookups:
 /// Unicode case folding (ς/σ, ſ/s, ϐ/β) plus canonical composition.
@@ -197,6 +227,11 @@ public struct Identity: Codable, Equatable, Sendable {
         guard lstat(path, &s) == 0 else { throw RenameError("Cannot inspect \(path): \(errnoText(errno))") }
         return Identity(s)
     }
+    /// The same item with the same content. File servers can correct a file's modification time
+    /// seconds after it was written, so only its size counts there.
+    func unchanged(_ other: Identity, network: Bool) -> Bool {
+        network ? sameLocation(other) && size == other.size : self == other
+    }
     /// The same directory entry object, ignoring content edits (size and modification time).
     public func sameLocation(_ other: Identity) -> Bool {
         device == other.device && inode == other.inode && birth == other.birth && nanos == other.nanos && kind == other.kind
@@ -215,7 +250,7 @@ public struct Entry: Identifiable, Equatable, Sendable {
         let fd = try directoryFD(URL(fileURLWithPath: self.path).deletingLastPathComponent().path)
         defer { close(fd) }
         var sourceStat = stat(), parentStat = stat()
-        guard fstat(fd, &parentStat) == 0, fstatat(fd, URL(fileURLWithPath: self.path).lastPathComponent, &sourceStat, AT_SYMLINK_NOFOLLOW) == 0 else { throw RenameError("Cannot inspect \(self.path): \(errnoText(errno))") }
+        guard fstat(fd, &parentStat) == 0, fstatat(fd, URL(fileURLWithPath: self.path).lastPathComponent, &sourceStat, AT_SYMLINK_NOFOLLOW) == 0 else { let code = errno; throw RenameError("Cannot inspect \(self.path): \(errnoText(code))", code: code) }
         identity = Identity(sourceStat)
         parent = Identity(parentStat)
         modified = Date(timeIntervalSince1970: Double(sourceStat.st_mtimespec.tv_sec) + Double(sourceStat.st_mtimespec.tv_nsec) / 1_000_000_000)
@@ -263,6 +298,8 @@ public struct ScanReport: Sendable {
     public var entries: [Entry]
     /// Explicit roots that are missing or cannot be inspected.
     public var missingRoots: [String]
+    /// Explicit roots that exist but could not be opened, for example without permission.
+    public var blockedRoots: [(path: String, code: Int32, message: String)] = []
     /// Skipped descendants, each naming the path and the system error.
     public var issues: [String]
 }
@@ -294,6 +331,7 @@ public struct Inventory: Sendable {
     }
     public func scanReport() -> ScanReport {
         var result: [Entry] = [], seen = Set<String>(), missing: [String] = [], issues: [String] = []
+        var blocked: [(path: String, code: Int32, message: String)] = []
         var listings: [String: [String]] = [:]
         func list(_ path: String) -> [String]? {
             if let cached = listings[path] { return cached }
@@ -312,7 +350,9 @@ public struct Inventory: Sendable {
         func visit(_ path: String, explicit: Bool, device: Int32?) {
             let e: Entry
             do { e = try Entry(path) } catch {
-                if explicit { missing.append(path) } else { issues.append(error.localizedDescription) }
+                let code = (error as? RenameError)?.code ?? 0
+                if explicit, code != 0, code != ENOENT, code != ENOTDIR { blocked.append((path, code, error.localizedDescription)) }
+                else if explicit { missing.append(path) } else { issues.append(error.localizedDescription) }
                 return
             }
             if let device, e.identity.device != device { return }
@@ -350,7 +390,7 @@ public struct Inventory: Sendable {
             }
         }
         for root in roots { visit(root, explicit: true, device: nil) }
-        return ScanReport(entries: result, missingRoots: missing, issues: issues)
+        return ScanReport(entries: result, missingRoots: missing, blockedRoots: blocked, issues: issues)
     }
 }
 public struct PlanItem: Sendable {
@@ -372,17 +412,13 @@ public struct PlanResult: Sendable {
     public init(items: [PlanItem], problems: [String: String]) { self.items = items; self.problems = problems }
 }
 public enum Planner {
-    private struct Folder { let nameMax: Int; let fat: Bool; let hfs: Bool; let exclusive: Bool; var names: Set<[UInt8]>? }
+    private struct Folder { let nameMax: Int; let fat: Bool; let hfs: Bool; var names: Set<[UInt8]>? }
     private static func folder(_ path: String, _ cache: inout [String: Folder]) -> Folder {
         if let cached = cache[path] { return cached }
         let max = pathconf(path, _PC_NAME_MAX)
-        var fs = statfs(), type = ""
-        if statfs(path, &fs) == 0 {
-            type = withUnsafePointer(to: &fs.f_fstypename) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) { String(cString: $0) } }
-        }
-        // Same capability test as Engine.apply's preflight, so planning and execution agree.
-        let exclusive = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming) == true
-        let folder = Folder(nameMax: max > 0 ? max : 255, fat: type == "msdos" || type == "exfat", hfs: type == "hfs", exclusive: exclusive, names: nil)
+        // Same test as Engine.apply's preflight, so planning and execution agree.
+        let volume = VolumeFacts(path)
+        let folder = Folder(nameMax: max > 0 ? max : 255, fat: volume.fat, hfs: volume.type == "hfs", names: nil)
         cache[path] = folder
         return folder
     }
@@ -413,7 +449,7 @@ public enum Planner {
             if name.utf8.elementsEqual(e.name.utf8) { continue }
             let parent = URL(fileURLWithPath: e.path).deletingLastPathComponent().path
             let facts = folder(parent, &folders)
-            var problem = !facts.exclusive && Self.emptyFile(e.identity) ? emptyFileProblem : nil
+            var problem = facts.fat && Self.emptyFile(e.identity) ? emptyFileProblem : nil
             if problem == nil { problem = RenameOperation.nameProblem(name, original: e.name) }
             if problem == nil, name.hasPrefix("."), !e.name.hasPrefix(".") { problem = "Would hide this item (name would start with a period)" }
             if problem == nil, facts.fat { problem = fatProblem(name) }
@@ -440,7 +476,7 @@ public enum Planner {
                     facts.names = (try? directoryNames(c.parent)).map { Set($0.map { Array($0.utf8) }) } ?? []
                     folders[c.parent] = facts
                 }
-                let equivalent = filesystemNameKey(c.name) == filesystemNameKey(c.entry.name) && existing == c.entry.identity
+                let equivalent = filesystemNameKey(c.name) == filesystemNameKey(c.entry.name) && existing.sameLocation(c.entry.identity)
                 guard equivalent, !(facts.names ?? []).contains(Array(c.name.utf8)) else {
                     problems[c.entry.path] = "An item named “\(c.name)” already exists."; continue
                 }
@@ -473,7 +509,7 @@ func directoryFD(_ path: String) throws -> Int32 {
         let code = errno
         close(fd)
         guard next >= 0 else {
-            throw RenameError("Cannot open folder \(path): \(errnoText(code))" + (code == ELOOP ? " (an ancestor is a symlink)" : ""))
+            throw RenameError("Cannot open folder \(path): \(errnoText(code))" + (code == ELOOP ? " (an ancestor is a symlink)" : ""), code: code)
         }
         fd = next
     }
@@ -890,7 +926,7 @@ public final class Engine {
     // MARK: Recovery
 
     private static func volumeUUID(_ folder: String) -> String? {
-        (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+        (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString ?? VolumeFacts(folder).shareID
     }
     /// Read once per device and public call, not per file.
     private func volumeUUID(_ folder: String, device: Int32) -> String? {
@@ -1010,7 +1046,7 @@ public final class Engine {
     // MARK: Moves
 
     /// A checked move holding its parent folder open.
-    private struct Move { let parent: Parent; var fd: Int32 { parent.fd }; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool }
+    private struct Move { let parent: Parent; var fd: Int32 { parent.fd }; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool, network: Bool }
     /// Errors after which a rename may still have reached the disk.
     private static let uncertainErrors: Set<Int32> = [EIO, ENXIO, ENODEV, EINTR, ETIMEDOUT, ESTALE, EBADF, ENOTCONN, ECONNRESET, EPIPE]
 
@@ -1023,7 +1059,7 @@ public final class Engine {
         let parent = try openParent(s)
         do {
             let move = Move(parent: parent, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
-                            exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent))
+                            exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent), network: VolumeFacts(fd: parent.fd).network)
             try checkSource(move, s, undo: undo)
             var occupant = stat()
             // Equivalent spellings always go through a temporary hop, so any entry is in the way.
@@ -1049,7 +1085,7 @@ public final class Engine {
             throw MoveFailure("This item no longer exists: \(m.source)", missing: true)
         }
         let id = m.parent.identity(current)
-        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id == s.identity else {
+        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id.unchanged(s.identity, network: m.network) else {
             throw MoveFailure(id.sameLocation(s.identity) ? "The file changed: \(m.source)" : "A different item is now at \(m.source)")
         }
     }
@@ -1111,7 +1147,7 @@ public final class Engine {
                 close(again.fd)
                 return true
             }
-            guard m.parent.identity(cs) == placeholder else { return true }
+            guard m.parent.identity(cs).unchanged(placeholder, network: m.network) else { return true }
             guard unlinkat(m.fd, m.destinationName, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else { return false }
             fsync(m.fd)
             return true
@@ -1122,7 +1158,7 @@ public final class Engine {
             try callBeforeRename()
             var cp = stat()
             try checkSource(m, s, undo: undo)
-            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp) == placeholder else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
+            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp).unchanged(placeholder, network: m.network) else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
             guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
         } catch {
             // Keep the reservation journaled until its placeholder is known to be gone.
@@ -1178,8 +1214,7 @@ public final class Engine {
                   RenameOperation.nameProblem(destination.lastPathComponent, original: item.entry.name) == nil else {
                 throw RenameError("Destination must be a valid name in the same folder: \(item.destination)")
             }
-            if Planner.emptyFile(item.entry.identity),
-               try parent.resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming != true {
+            if Planner.emptyFile(item.entry.identity), VolumeFacts(parent.path).fat {
                 throw RenameError("\(Planner.emptyFileProblem) \(item.entry.path)")
             }
             for path in [item.entry.path, item.destination] {
@@ -1200,7 +1235,7 @@ public final class Engine {
             let sourceName = (item.entry.path as NSString).lastPathComponent, destinationName = (item.destination as NSString).lastPathComponent
             // Journal a temporary hop only for filesystem-equivalent case/Unicode changes of this same entry.
             if filesystemNameKey(sourceName) == filesystemNameKey(destinationName),
-               let id = try? Identity.read(item.destination), id == item.entry.identity {
+               let id = try? Identity.read(item.destination), id.sameLocation(item.entry.identity) {
                 let temporary = (item.entry.path as NSString).deletingLastPathComponent + "/" + Self.temporaryPrefix + UUID().uuidString
                 let hop = try execute(item.entry.path, temporary, item.entry.identity, item.entry.parent, batch, date)
                 do { try execute(temporary, item.destination, hop.identity, item.entry.parent, batch, date) }

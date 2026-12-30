@@ -290,10 +290,8 @@ struct PathMap {
     }
     /// `nil` stands for a dropped item that could not be loaded as a file URL.
     func receiveDrop(_ items: [URL?]) {
-        let valid = items.compactMap { $0 }.filter { url in
-            var s = stat()
-            return url.isFileURL && lstat(url.path, &s) == 0
-        }
+        // The scan opens the files off the main thread and reports what is missing or blocked.
+        let valid = items.compactMap { $0 }.filter(\.isFileURL)
         let skipped = items.count - valid.count
         let dropNotes = skipped > 0 ? [ModelText.droppedSkipped(skipped)] : []
         guard !valid.isEmpty else {
@@ -587,7 +585,7 @@ struct PathMap {
         state = .idle
         if rebuildPending || !pendingURLs.isEmpty { rebuild(); return }
         // Missing roots must not fail every later scan.
-        let missing = Set(report.missingRoots)
+        let missing = Set(report.missingRoots + report.blockedRoots.map(\.path))
         inventory.roots.removeAll { missing.contains($0) }
         var seen = Set<EntryKey>(), rows = rows
         for i in rows.indices where rows[i].done {
@@ -618,9 +616,12 @@ struct PathMap {
         for i in scanned.indices { scanned[i].added = i }
         self.rows = scanned
         selection.formIntersection(Set(scanned.map(\.id)))
-        scanIssues = report.missingRoots.map { String(localized: "No longer exists: \($0)") } + report.issues
+        scanIssues = report.missingRoots.map { String(localized: "No longer exists: \($0)") } + report.blockedRoots.map(\.message) + report.issues
         scanNotes = []
         if !report.missingRoots.isEmpty { scanNotes.append(ModelText.missingRoots(report.missingRoots.count)) }
+        if let first = report.blockedRoots.first(where: { $0.code == EPERM }) ?? report.blockedRoots.first {
+            scanNotes.append(ModelText.blocked(report.blockedRoots.count, code: first.code))
+        }
         if !report.issues.isEmpty { scanNotes.append(ModelText.unreadable(report.issues.count)) }
         preview()
     }

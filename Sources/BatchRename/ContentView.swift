@@ -53,7 +53,10 @@ struct ContentView: View {
         }
         // `.item` also accepts drops that are not files (for example Photos promises) so they can be reported.
         .onDrop(of: [UTType.fileURL, UTType.item], isTargeted: $ui.dropTargeted) { providers in
-            DropLoader.load(providers) { model.receiveDrop($0) }
+            // Reading the drag pasteboard is what gives the app access to the dropped files.
+            let files = DropLoader.files(on: NSPasteboard(name: .drag))
+            if files.contains(where: { $0 != nil }) { model.receiveDrop(files) }
+            else { DropLoader.load(providers) { model.receiveDrop($0) } }
             return true
         }
         .sheet(isPresented: $ui.showingHistory) { HistorySheet(model: model, ui: ui) }
@@ -61,6 +64,12 @@ struct ContentView: View {
 }
 
 enum DropLoader {
+    /// Every dropped file, wherever it is stored, plus one `nil` per item that is not a file.
+    static func files(on pasteboard: NSPasteboard) -> [URL?] {
+        let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
+            .map { ($0 as NSURL).filePathURL ?? $0 }
+        return urls + [URL?](repeating: nil, count: max(0, (pasteboard.pasteboardItems?.count ?? 0) - urls.count))
+    }
     /// One result per provider; `nil` when the provider has no readable file URL.
     static func load(_ providers: [NSItemProvider], completion: @escaping @MainActor ([URL?]) -> Void) {
         let group = DispatchGroup(), lock = NSLock()
