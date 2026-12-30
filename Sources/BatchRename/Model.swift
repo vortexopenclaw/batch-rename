@@ -837,6 +837,9 @@ struct PathMap {
         refreshHistory()
         notes = queuedNotes; queuedNotes = []
         switch result {
+        // INTEGRATION: once `ApplyOutcome.skipped` exists, use
+        // ModelText.restored(outcome.renamed, missing: outcome.skipped.filter(\.missing).count,
+        //                    failures: outcome.skipped.filter { !$0.missing }.map(\.reason))
         case .success(let outcome): self.outcome = ModelText.restored(outcome.renamed)
         case .failure(let error):
             // An ancestor may already have been restored before a child was rejected.

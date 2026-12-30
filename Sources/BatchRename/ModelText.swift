@@ -50,6 +50,21 @@ enum ModelText {
     static func restored(_ n: Int) -> String {
         n == 1 ? String(localized: "Restored 1 original name.") : String(localized: "Restored \(number(n)) original names.")
     }
+    /// Outcome of an undo that continued past items it could not restore. `missing` counts items
+    /// that no longer exist, and `failures` holds the reason for every other skipped item.
+    static func restored(_ n: Int, missing: Int, failures: [String]) -> String {
+        guard missing > 0 || !failures.isEmpty else { return restored(n) }
+        var parts = [n == 0 ? String(localized: "Nothing was restored.") : String(localized: "Restored \(items(n)).")]
+        if missing > 0 {
+            parts.append(missing == 1 ? String(localized: "1 item no longer exists.") : String(localized: "\(number(missing)) items no longer exist."))
+        }
+        if let reason = failures.first {
+            if failures.count == 1 { parts.append(String(localized: "1 item could not be restored: \(reason)")) }
+            else if Set(failures).count == 1 { parts.append(String(localized: "\(number(failures.count)) items could not be restored: \(reason)")) }
+            else { parts.append(String(localized: "\(number(failures.count)) items could not be restored. First problem: \(reason)")) }
+        }
+        return parts.joined(separator: " ")
+    }
     static func undoStopped(_ error: String) -> String { String(localized: "Undo stopped safely: \(error)") }
     static func missingRoots(_ n: Int) -> String {
         n == 1 ? String(localized: "Skipped 1 item that no longer exists.") : String(localized: "Skipped \(number(n)) items that no longer exist.")

@@ -307,5 +307,15 @@ final class AppFixTests: ScratchTestCase {
         c.endEditing(commit: true); try await waitForIdle(m)
         XCTAssertEqual(try row(m, "b.txt").proposed, "typed.txt")
     }
+
+    // MARK: 8. Undo that continues past items it could not restore
+
+    func testPartialUndoWording() {
+        XCTAssertEqual(ModelText.restored(8, missing: 1, failures: ["reason"]), "Restored 8 items. 1 item no longer exists. 1 item could not be restored: reason")
+        XCTAssertEqual(ModelText.restored(1, missing: 1200, failures: []), "Restored 1 item. 1,200 items no longer exist.")
+        XCTAssertEqual(ModelText.restored(0, missing: 0, failures: ["same", "same"]), "Nothing was restored. 2 items could not be restored: same")
+        XCTAssertEqual(ModelText.restored(3, missing: 0, failures: ["one", "two"]), "Restored 3 items. 2 items could not be restored. First problem: one")
+        XCTAssertEqual(ModelText.restored(2, missing: 0, failures: []), ModelText.restored(2))
+    }
 }
 #endif
