@@ -252,9 +252,11 @@ struct InstallPlan: Codable {
     static func acknowledge() {
         guard AppDelegate.model?.startupHealthy == true else { return }
         let args = CommandLine.arguments
+        var active: URL?
         if args.count == 4, args[1] == "--update-health" {
             do {
                 let plan = try JSONDecoder().decode(InstallPlan.self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
+                active = plan.transaction
                 guard plan.original == Bundle.main.bundleURL, plan.token == args[3], UpdatePolicy.sameVersion(plan.manifest.version, Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String),
                       plan.transaction.deletingLastPathComponent() == plan.original.deletingLastPathComponent() else { throw RenameError("Install plan does not describe this app") }
                 try UpdateInstaller.physical(plan.transaction)
@@ -265,6 +267,8 @@ struct InstallPlan: Codable {
         // Housekeeping runs once per healthy launch, after any acknowledgment above.
         guard !cleanedUp else { return }; cleanedUp = true
         let original = Bundle.main.bundleURL, info = Bundle.main.infoDictionary
+        // Before clearing markers, which would make an old attempt look recent.
+        UpdateTransactions.removeFailedAttempts(original: original, active: active)
         UpdateTransactions.clearResolvedRecovery(original: original, runningVersion: info?["CFBundleShortVersionString"] as? String, runningBuild: info?["CFBundleVersion"] as? String)
         UpdateTransactions.cleanUpAfterHealthyLaunch(original: original)
     }

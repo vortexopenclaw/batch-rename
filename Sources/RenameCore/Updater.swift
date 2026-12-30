@@ -215,11 +215,49 @@ public enum UpdateTransactions {
         for (index, (directory, record, _)) in acknowledged.enumerated() {
             let running = UpdatePolicy.sameVersion(record.manifest.version, runningVersion) && record.manifest.build == runningBuild
             if index == 0 || running {
-                for remnant in ["release.zip", "install", "stage"] { try? FileManager.default.removeItem(at: directory.appendingPathComponent(remnant)) }
+                for remnant in remnants { try? FileManager.default.removeItem(at: directory.appendingPathComponent(remnant)) }
             } else {
                 try? FileManager.default.removeItem(at: directory)
             }
         }
+    }
+    static let remnants = ["release.zip", "install", "stage"]
+    /// Small files that mean nothing once an attempt has replaced nothing.
+    static let attemptRecords: Set<String> = ["plan.json", "ready", "original-info.plist", "original-code.sha256", recoveryMarker]
+    static let failedAttemptAge: TimeInterval = 24 * 60 * 60
+    /// Removes the leftovers of attempts that replaced nothing, once nothing in them has changed for a day.
+    /// Anything unknown stays: a backup, an acknowledgment, another app's or an unreadable plan, or extra files.
+    public static func removeFailedAttempts(original: URL, active: URL?, now: Date = Date()) {
+        let parent = original.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else { return }
+        let ours = Set(records(original: original).map(\.0.lastPathComponent))
+        for name in names where name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil {
+            let directory = parent.appendingPathComponent(name, isDirectory: true)
+            var metadata = stat()
+            guard active?.lastPathComponent != name,
+                  lstat(directory.path, &metadata) == 0, metadata.st_mode & UInt16(S_IFMT) == UInt16(S_IFDIR), metadata.st_uid == getuid(),
+                  (try? UpdateInstaller.physical(directory)) != nil,
+                  // A download interrupted before the plan was written has no plan at all.
+                  ours.contains(name) || isMissing(directory.appendingPathComponent("plan.json")),
+                  isMissing(directory.appendingPathComponent("healthy")), !hasBackup(directory),
+                  let newest = newestChange(in: directory), now.timeIntervalSince(newest) > failedAttemptAge else { continue }
+            for remnant in remnants { try? FileManager.default.removeItem(at: directory.appendingPathComponent(remnant)) }
+            guard let left = try? FileManager.default.contentsOfDirectory(atPath: directory.path), attemptRecords.isSuperset(of: left) else { continue }
+            for record in left { unlink(directory.appendingPathComponent(record).path) }
+            // Fails harmlessly if anything new appeared.
+            rmdir(directory.path)
+        }
+    }
+    /// Latest modification of the folder or a direct entry. Nil when any of them cannot be read.
+    private static func newestChange(in directory: URL) -> Date? {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return nil }
+        var newest = Date.distantPast
+        for path in [directory.path] + names.map({ directory.appendingPathComponent($0).path }) {
+            var metadata = stat()
+            guard lstat(path, &metadata) == 0 else { return nil }
+            newest = max(newest, Date(timeIntervalSince1970: TimeInterval(metadata.st_mtimespec.tv_sec)))
+        }
+        return newest
     }
     /// Clears the recovery marker when the running app is the acknowledged result of that transaction
     /// (for example, the helper timed out before a slow but successful startup acknowledged), or when
