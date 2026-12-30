@@ -55,4 +55,27 @@ final class EngineReviewTests: VolumeTestCase {
             e = nil; card.pull()
         }
     }
+
+    /// A case change cut off by a pulled card can leave the clip hidden. Its record must outlive
+    /// the history limit, or nothing ever returns the clip to a visible name.
+    func testHistoryLimitKeepsAnUnresolvedCaseHop() throws {
+        for (label, hopDone) in [("first hop pending", false), ("second hop pending", true)] {
+            let folder = root.appendingPathComponent("SD \(label)"), clip = try file("clip.MP4", in: folder)
+            let temporary = folder.appendingPathComponent(".batch-rename-" + UUID().uuidString).path
+            let entry = try Entry(clip), batch = UUID()
+            var steps = [Step(source: clip, destination: temporary, identity: entry.identity, parent: entry.parent, batch: batch, done: hopDone)]
+            if hopDone { steps.append(Step(source: temporary, destination: folder.appendingPathComponent("clip.mp4").path, identity: entry.identity, parent: entry.parent, batch: batch)) }
+            for n in 0..<Engine.maxBatches { steps.append(Step(source: "/nonexistent/\(n)", destination: "/nonexistent/\(n)X", identity: entry.identity, parent: entry.parent, done: true)) }
+            try move(clip, temporary); try move(folder.path, folder.path + "-away")
+            try writeJournal(Journal(steps: steps))
+            var e: Engine? = try engine()
+            XCTAssertFalse(e!.steps.isEmpty)
+            XCTAssertEqual(try temporaries(URL(fileURLWithPath: folder.path + "-away")).count, 1)
+            e = nil
+            try move(folder.path + "-away", folder.path)
+            e = try engine()
+            XCTAssertEqual(try names(folder), ["clip.MP4"], label)
+            e = nil
+        }
+    }
 }

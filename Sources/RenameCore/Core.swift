@@ -877,8 +877,9 @@ public final class Engine {
             live[step.batch] = (live[step.batch] ?? false) || !step.finished
             if step.abandoned == true && !launching { abandoned.insert(step.batch) }
         }
-        // Never drop a batch whose case hop is still stranded at a temporary name.
+        // Never drop a batch whose case hop is, or while unresolved may be, stranded at a temporary name.
         let stranded = strandedHops().map { journal.steps[$0].batch }
+            + journal.steps.filter { $0.unresolved && (Self.isTemporary($0.source) || Self.isTemporary($0.destination)) }.map(\.batch)
         let keep = Set(order.filter { live[$0]! }.suffix(Self.maxBatches)).union(stranded).union(abandoned)
         guard keep.count < order.count else { return }
         journal.steps.removeAll { !keep.contains($0.batch) }
