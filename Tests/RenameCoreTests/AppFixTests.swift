@@ -212,5 +212,50 @@ final class AppFixTests: ScratchTestCase {
         m.rebuild(); try await waitForIdle(m)
         XCTAssertEqual(try row(m, "IMG_1.jpg").proposed, "IMG_1X.jpg")
     }
+
+    // MARK: 5. Completed paths are never read on the main thread
+
+    @MainActor func testCompletedPathsAreReadOnlyByScansOffTheMainThread() async throws {
+        let a = try file("a.txt"), b = try file("b.txt")
+        let lock = NSLock(); var reads: [(path: String, main: Bool)] = []
+        Model.inspectionForTesting = { path in lock.lock(); reads.append((path, Thread.isMainThread)); lock.unlock() }
+        defer { Model.inspectionForTesting = nil }
+        var m: Model? = try await model([a])
+        m!.apply(); try await waitForIdle(m)
+        m!.rebuild(); try await waitForIdle(m)
+        XCTAssertTrue(m!.rows[0].done)
+        // The scan finds nothing now, so the listed row itself must be checked.
+        m!.files = false; try await waitForIdle(m)
+        XCTAssertEqual(m!.rows.map(\.done), [true])
+        m!.files = true; try await waitForIdle(m)
+        m!.add([url(b)]); try await waitForIdle(m); m!.apply(); try await waitForIdle(m)
+        m!.undo(); try await waitForIdle(m)
+        XCTAssertEqual(reads.filter(\.main).map(\.path), [])
+        XCTAssertFalse(reads.isEmpty)
+        m = nil; reads = []
+        m = makeModel(journalURL)
+        XCTAssertTrue(m!.startupHealthy); XCTAssertEqual(reads.map(\.path), [], "Launch must not touch completed files")
+        // Unrelated completed files stay untouched by later scans too, so a sleeping disk cannot delay them.
+        m!.operation.text = "X"; m!.add([url(b)]); try await waitForIdle(m)
+        XCTAssertEqual(reads.map(\.path), [])
+    }
+    @MainActor func testCompletedRowIsNeverPublishedAsPending() async throws {
+        let a = try file("a.txt"), renamed = root.appendingPathComponent("aX.txt")
+        var m: Model? = try await model([a])
+        var early = 0
+        let applying = m!.$rows.sink { early += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
+        m!.apply(); try await waitForIdle(m)
+        applying.cancel()
+        XCTAssertEqual(early, 0)
+        for relaunch in [false, true] {
+            if relaunch { m = nil; m = makeModel(journalURL); m!.operation.text = "Y"; m!.add([renamed]) }
+            var pending = 0
+            let watch = m!.$rows.sink { pending += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
+            if !relaunch { m!.operation.text = "Y"; m!.rebuild() }
+            try await waitForIdle(m)
+            watch.cancel()
+            XCTAssertEqual(pending, 0); XCTAssertTrue(try XCTUnwrap(m!.rows.first).done); XCTAssertEqual(m!.pendingCount, 0)
+        }
+    }
 }
 #endif

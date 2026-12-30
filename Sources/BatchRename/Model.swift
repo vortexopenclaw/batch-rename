@@ -218,7 +218,6 @@ struct PathMap {
     nonisolated(unsafe) static var inspectionForTesting: ((String) -> Void)?
 
     private var inventory = Inventory()
-    private var frozen = Set<EntryKey>()
     /// Entries renamed in this session, like `Engine.completedPaths`, but kept after the
     /// engine prunes their batch so a rescan never makes them pending again.
     private var sessionCompleted: [String: Identity] = [:]
@@ -240,7 +239,6 @@ struct PathMap {
             let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Batch Rename")
             engine = try Engine(journalURL: journalURL ?? AppUpdater.fixtureJournal ?? root.appendingPathComponent("undo.json"))
             refreshHistory()
-            refreshFrozen()
         } catch { engineFailure = "Rename unavailable: " + error.localizedDescription; message = engineFailure! }
     }
 
@@ -511,18 +509,20 @@ struct PathMap {
 
     // MARK: Scanning
 
-    private func refreshFrozen() {
-        frozen = []
-        let completed = (engine?.completedPaths ?? [:]).merging(sessionCompleted) { recorded, _ in recorded }
-        for (path, id) in completed {
-            // Content edits must not make a previously completed directory entry pending.
-            // Move and undo validation still use the complete recorded identity.
-            Self.inspectionForTesting?(path)
-            if let entry = try? Entry(path),
-               entry.identity.device == id.device, entry.identity.inode == id.inode,
-               entry.identity.birth == id.birth, entry.identity.nanos == id.nanos,
-               entry.identity.kind == id.kind { frozen.insert(key(entry)) }
+    /// Completed entries among the scanned and already listed ones. Runs on the worker queue,
+    /// and reads only listed rows, so files completed elsewhere (a sleeping disk) cost nothing.
+    /// Content edits must not make a previously completed directory entry pending.
+    /// Move and undo validation still use the complete recorded identity.
+    nonisolated private static func completedKeys(_ completed: [String: Identity], scanned: [Entry], listed: [Entry]) -> Set<EntryKey> {
+        guard !completed.isEmpty else { return [] }
+        var keys = Set<EntryKey>()
+        for entry in scanned where completed[entry.path]?.sameLocation(entry.identity) == true { keys.insert(EntryKey(entry)) }
+        for row in listed where !keys.contains(EntryKey(row)) {
+            guard let recorded = completed[row.path] else { continue }
+            inspectionForTesting?(row.path)
+            if let entry = try? Entry(row.path), recorded.sameLocation(entry.identity) { keys.insert(EntryKey(entry)) }
         }
+        return keys
     }
     /// Moves a completed path, and anything inside a completed folder, from one path to another.
     private func moveCompleted(from source: String, to destination: String, identity: Identity?) {
@@ -556,19 +556,20 @@ struct PathMap {
         inventory.includeCompanions = companions
         state = .scanning
         generation += 1
-        let inventory = inventory
+        let inventory = inventory, engine = engine, session = sessionCompleted, listed = rows.filter(\.done).map(\.entry)
         worker.async {
             let report = inventory.scanReport()
-            DispatchQueue.main.async { self.finishScan(report) }
+            let completed = (engine?.completedPaths ?? [:]).merging(session) { recorded, _ in recorded }
+            let frozen = Self.completedKeys(completed, scanned: report.entries, listed: listed)
+            DispatchQueue.main.async { self.finishScan(report, frozen: frozen) }
         }
     }
-    private func finishScan(_ report: ScanReport) {
+    private func finishScan(_ report: ScanReport, frozen: Set<EntryKey>) {
         state = .idle
         if rebuildPending || !pendingURLs.isEmpty { rebuild(); return }
         // Missing roots must not fail every later scan.
         let missing = Set(report.missingRoots)
         inventory.roots.removeAll { missing.contains($0) }
-        refreshFrozen()
         var seen = Set<EntryKey>()
         let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
@@ -776,7 +777,6 @@ struct PathMap {
         rows = updated
         keepCompanionsListed(updated.filter { !$0.done })
         for step in steps { moveCompleted(from: step.source, to: step.destination, identity: step.identity) }
-        refreshFrozen()
         state = .idle
         refreshHistory()
         let renamed = files + folders
@@ -824,7 +824,6 @@ struct PathMap {
         keepCompanionsListed(rows.filter { !$0.done || remapped.renamed.contains($0.id) })
         usedNumbers = []
         for step in undone.reversed() { moveCompleted(from: step.destination, to: step.source, identity: nil) }
-        refreshFrozen()
         state = .idle
         refreshHistory()
         notes = queuedNotes; queuedNotes = []
