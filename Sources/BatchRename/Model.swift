@@ -74,6 +74,47 @@ struct Row: Identifiable {
     }
 }
 
+/// A directory entry: its path plus the identity of the item there.
+struct EntryKey: Hashable {
+    var path: String
+    let device: Int32, inode: UInt64, birth: Int64, nanos: Int64
+    init(_ entry: Entry) {
+        path = entry.path
+        device = entry.identity.device; inode = entry.identity.inode; birth = entry.identity.birth; nanos = entry.identity.nanos
+    }
+}
+
+/// Where finished steps moved paths, including everything inside renamed folders.
+struct PathMap {
+    private var moves: [(from: String, to: String)]
+    private var bySource: [String: [Int]] = [:]
+    init(_ steps: [Step], reverse: Bool) {
+        moves = steps.map { reverse ? ($0.destination, $0.source) : ($0.source, $0.destination) }
+        for (i, move) in moves.enumerated() { bySource[move.from, default: []].append(i) }
+    }
+    /// `renamed` is true when the item itself was a step, not only a folder above it.
+    func map(_ path: String) -> (path: String, renamed: Bool) {
+        var path = path, renamed = false, next = 0
+        while next < moves.count {
+            // The earliest remaining step that moves this path or a folder above it.
+            var found: (step: Int, prefix: Substring)?
+            for prefix in Self.selfAndAncestors(path) {
+                if let i = bySource[String(prefix)]?.first(where: { $0 >= next }), i < found?.step ?? Int.max { found = (i, prefix) }
+            }
+            guard let found else { break }
+            if found.prefix.endIndex == path.endIndex { renamed = true }
+            path = moves[found.step].to + path[found.prefix.endIndex...]
+            next = found.step + 1
+        }
+        return (path, renamed)
+    }
+    static func selfAndAncestors(_ path: String) -> [Substring] {
+        var result = [path[...]]
+        while let slash = result.last!.lastIndex(of: "/"), slash > path.startIndex { result.append(path[..<slash]) }
+        return result
+    }
+}
+
 @MainActor final class Model: ObservableObject {
     // MARK: Rows and filtering
 
@@ -86,12 +127,12 @@ struct Row: Identifiable {
     @Published var selection = Set<UUID>()
     @Published private(set) var disabledTypes = Set<String>()
     /// Hand-typed names keyed by directory entry (path plus identity).
-    @Published private(set) var overrides: [String: String] = [:]
+    @Published private(set) var overrides: [EntryKey: String] = [:]
     /// Order of hand edits; a companion group's other rows follow its newest edit.
-    private var editOrder: [String: Int] = [:]
+    private var editOrder: [EntryKey: Int] = [:]
     private var editCounter = 0
     /// Companion rows the user set back to automatic, so they stop following the group's edit.
-    private var keepAutomatic = Set<String>()
+    private var keepAutomatic = Set<EntryKey>()
     private var excluded = Set<String>()
 
     // MARK: Settings
@@ -122,7 +163,7 @@ struct Row: Identifiable {
             resetNotes(); preview()
         }
     }
-    private var manualRank: [String: Int] = [:]
+    private var manualRank: [EntryKey: Int] = [:]
     private var movingRows = false
     /// Positions already used by rows completed with the current settings. Rows left after a
     /// cancelled batch, or added later, take the free ones instead of starting over.
@@ -173,9 +214,11 @@ struct Row: Identifiable {
     // Internal deterministic test seams. Both run on the worker queue.
     var beforeMoveForTesting: ((PlanItem) throws -> Void)?
     var beforeValidationForTesting: (() -> Void)?
+    /// Called for every completed path read from disk, on the reading thread.
+    nonisolated(unsafe) static var inspectionForTesting: ((String) -> Void)?
 
     private var inventory = Inventory()
-    private var frozen = Set<String>()
+    private var frozen = Set<EntryKey>()
     /// Entries renamed in this session, like `Engine.completedPaths`, but kept after the
     /// engine prunes their batch so a rescan never makes them pending again.
     private var sessionCompleted: [String: Identity] = [:]
@@ -356,7 +399,7 @@ struct Row: Identifiable {
 
     // MARK: Manual names
 
-    private func key(_ e: Entry) -> String { "\(e.path)|\(e.identity.device)|\(e.identity.inode)|\(e.identity.birth)|\(e.identity.nanos)" }
+    private func key(_ e: Entry) -> EntryKey { EntryKey(e) }
     /// Sets a hand-typed new name. Empty or automatic names revert to automatic.
     /// With companion files on, the group's other rows follow the newest edit. Their
     /// names are derived during preview, so later changes or reverts carry over.
@@ -389,9 +432,9 @@ struct Row: Identifiable {
     }
     /// Names companions derive from the newest hand edit in their group. Rows with their
     /// own edit, rows set back to automatic, folders, and mismatched names are left alone.
-    private func companionNames(_ rows: [Row], eligible: Set<UUID>) -> [String: (name: String, source: String)] {
+    private func companionNames(_ rows: [Row], eligible: Set<UUID>) -> [EntryKey: (name: String, source: EntryKey)] {
         guard companions else { return [:] }
-        var sources: [String: (order: Int, key: String, automatic: String, name: String)] = [:]
+        var sources: [String: (order: Int, key: EntryKey, automatic: String, name: String)] = [:]
         for row in rows where eligible.contains(row.id) && !row.done && !row.entry.identity.folder {
             let k = key(row.entry)
             guard let name = overrides[k], let order = editOrder[k] else { continue }
@@ -399,7 +442,7 @@ struct Row: Identifiable {
             if (sources[group]?.order ?? Int.min) < order { sources[group] = (order, k, row.automatic, name) }
         }
         guard !sources.isEmpty else { return [:] }
-        var result: [String: (name: String, source: String)] = [:]
+        var result: [EntryKey: (name: String, source: EntryKey)] = [:]
         for row in rows where eligible.contains(row.id) && !row.done && !row.entry.identity.folder {
             let k = key(row.entry)
             guard overrides[k] == nil, !keepAutomatic.contains(k), let source = sources[Self.group(of: row.entry)], source.key != k,
@@ -458,6 +501,7 @@ struct Row: Identifiable {
         for (path, id) in completed {
             // Content edits must not make a previously completed directory entry pending.
             // Move and undo validation still use the complete recorded identity.
+            Self.inspectionForTesting?(path)
             if let entry = try? Entry(path),
                entry.identity.device == id.device, entry.identity.inode == id.inode,
                entry.identity.birth == id.birth, entry.identity.nanos == id.nanos,
@@ -505,7 +549,7 @@ struct Row: Identifiable {
         let missing = Set(report.missingRoots)
         inventory.roots.removeAll { missing.contains($0) }
         refreshFrozen()
-        var seen = Set<String>()
+        var seen = Set<EntryKey>()
         let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
         let previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
@@ -616,27 +660,34 @@ struct Row: Identifiable {
 
     // MARK: Renaming and undo
 
-    private func remapPaths(_ steps: [Step], reverse: Bool) -> (rows: [Row], changed: Set<UUID>, oldKeys: [String]) {
-        func map(_ path: String) -> (String, Bool) {
-            var path = path, changed = false
-            for step in steps {
-                let (from, to) = reverse ? (step.destination, step.source) : (step.source, step.destination)
-                if path == from { path = to; changed = true }
-                else if path.hasPrefix(from + "/") { path = to + path.dropFirst(from.count) }
+    /// Moves everything stored by path after a rename or undo, without reading the disk:
+    /// the engine has verified each step. The caller publishes the returned rows.
+    private func remapPaths(_ steps: [Step], reverse: Bool) -> (rows: [Row], renamed: Set<UUID>) {
+        let moves = PathMap(steps, reverse: reverse)
+        /// Settings follow a renamed folder. A row's own rename uses them up.
+        func rekey<V>(_ values: [EntryKey: V], droppingRenamed: Bool) -> [EntryKey: V] {
+            var result: [EntryKey: V] = [:]
+            for (key, value) in values {
+                let (path, renamed) = moves.map(key.path)
+                guard !(renamed && droppingRenamed) else { continue }
+                var key = key; key.path = path
+                result[key] = value
             }
-            return (path, changed)
+            return result
         }
-        var updated = rows, changed = Set<UUID>(), oldKeys: [String] = []
+        overrides = rekey(overrides, droppingRenamed: !reverse)
+        editOrder = rekey(editOrder, droppingRenamed: !reverse)
+        keepAutomatic = Set(rekey(Dictionary(uniqueKeysWithValues: keepAutomatic.map { ($0, true) }), droppingRenamed: !reverse).keys)
+        var updated = rows, changed = Set<UUID>()
         for i in updated.indices {
-            let (path, renamed) = map(updated[i].entry.path)
-            guard path != updated[i].entry.path || renamed, let entry = try? Entry(path) else { continue }
-            if renamed { changed.insert(updated[i].id); oldKeys.append(key(updated[i].entry)) }
-            updated[i].entry = entry
+            let (path, renamed) = moves.map(updated[i].entry.path)
+            if renamed { changed.insert(updated[i].id) }
+            updated[i].entry.path = path
         }
         // Keep root selections and exclusions in sync when folders themselves move.
-        excluded = Set(excluded.map { map($0).0 })
-        inventory.roots = inventory.roots.map { map($0).0 }
-        return (updated, changed, oldKeys)
+        excluded = Set(excluded.map { moves.map($0).path })
+        inventory.roots = inventory.roots.map { moves.map($0).path }
+        return (updated, changed)
     }
     func apply() {
         guard canRename, let engine else { return }
@@ -664,16 +715,14 @@ struct Row: Identifiable {
         }
     }
     private func finishApply(_ result: Result<ApplyOutcome, Error>, steps: [Step], files: Int, folders: Int, total: Int) {
-        let remapped = remapPaths(steps, reverse: false)
+        let remapped = remapPaths(steps, reverse: false), changed = remapped.renamed
         var updated = remapped.rows
-        let changed = remapped.changed, oldKeys = remapped.oldKeys
         for i in updated.indices where changed.contains(updated[i].id) {
             if let number = updated[i].number { usedNumbers.insert(number) }
             updated[i].done = true; updated[i].proposed = updated[i].entry.name; updated[i].manual = false
             updated[i].problem = nil; updated[i].problemName = nil
         }
         rows = updated
-        for k in oldKeys { overrides[k] = nil; editOrder[k] = nil; keepAutomatic.remove(k) }
         for step in steps { moveCompleted(from: step.source, to: step.destination, identity: step.identity) }
         refreshFrozen()
         state = .idle
@@ -717,8 +766,7 @@ struct Row: Identifiable {
     }
     private func finishUndo(_ result: Result<ApplyOutcome, Error>, undone: [Step], restored: Int) {
         // Undo runs newest step first; replay that order to map rows back.
-        let (updated, _, _) = remapPaths(undone.reversed(), reverse: true)
-        rows = updated
+        rows = remapPaths(undone.reversed(), reverse: true).rows
         usedNumbers = []
         for step in undone.reversed() { moveCompleted(from: step.destination, to: step.source, identity: nil) }
         refreshFrozen()
