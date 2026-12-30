@@ -435,15 +435,16 @@ final class JournalLogTests: ScratchTestCase {
         XCTAssertFalse(exists(b), label); XCTAssertTrue(exists(b + "X"), label); XCTAssertTrue(e!.canUndo, label)
         try e!.undo(); XCTAssertTrue(exists(b), label)
         e = nil
-        // Anything other than the exact empty placeholder is ambiguous.
+        // Anything other than the exact empty placeholder is never removed.
         let c = try file("c-\(UUID().uuidString.prefix(4))", in: base), cs = try step(c)
         FileManager.default.createFile(atPath: c + "X", contents: nil)
         let placeholder = try Identity.read(c + "X")
         try Data("someone else".utf8).write(to: URL(fileURLWithPath: c + "X"))
         try writeJournal(Journal()); try writeLog([.intent(cs), .reserved(cs.id, placeholder)])
-        XCTAssertThrowsError(try engine(), label)
+        e = try engine()
+        XCTAssertFalse(e!.canUndo, label); XCTAssertTrue(exists(c), label)
         XCTAssertEqual(try String(contentsOfFile: c + "X", encoding: .utf8), "someone else", label)
-        // Init compacted the log into the snapshot before refusing; clear it for the next volume.
+        e = nil
         XCTAssertFalse(exists(logURL.path), label)
         try writeJournal(Journal())
     }

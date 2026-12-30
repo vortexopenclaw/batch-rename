@@ -313,7 +313,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(try String(contentsOfFile: a, encoding: .utf8), "a")
     }
 
-    func testSourceSubstitutionAtSyscallBoundaryRequiresRecovery() throws {
+    func testSourceSubstitutionAtSyscallBoundaryLeavesFilesAlone() throws {
         for undo in [false, true] {
             let a = try file(undo ? "undo" : "forward")
             var e: Engine? = try Engine(journalURL: root.appendingPathComponent(undo ? "u/undo.json" : "f/undo.json"))
@@ -330,15 +330,17 @@ final class CoreTests: XCTestCase {
             XCTAssertEqual(try String(contentsOfFile: destination, encoding: .utf8), "substitute")
             XCTAssertTrue(FileManager.default.fileExists(atPath: source + "-original"))
             XCTAssertFalse(FileManager.default.fileExists(atPath: source))
-            XCTAssertThrowsError(try e!.apply([]))
+            XCTAssertNoThrow(try e!.apply([]))
             e = nil
-            XCTAssertThrowsError(try Engine(journalURL: root.appendingPathComponent(undo ? "u/undo.json" : "f/undo.json"))) {
-                XCTAssertTrue($0.localizedDescription.contains("Identity changed during rename"))
-            }
+            // The step stays unresolved: neither applied nor undoable, and no file is touched.
+            e = try Engine(journalURL: root.appendingPathComponent(undo ? "u/undo.json" : "f/undo.json"))
+            XCTAssertFalse(e!.canUndo); XCTAssertTrue(e!.completedPaths.isEmpty)
+            XCTAssertEqual(try String(contentsOfFile: destination, encoding: .utf8), "substitute")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: source + "-original"))
         }
     }
 
-    func testParentSubstitutionAtSyscallBoundaryRequiresRecovery() throws {
+    func testParentSubstitutionAtSyscallBoundaryLeavesFilesAlone() throws {
         let a = try file("parent/a")
         let parent = root.appendingPathComponent("parent").path
         var e: Engine? = try engine()
@@ -350,7 +352,9 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: parent + "-moved/aX"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: parent + "/aX"))
         e = nil
-        XCTAssertThrowsError(try engine())
+        e = try engine()
+        XCTAssertFalse(e!.canUndo)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parent + "-moved/aX"))
     }
 
     func testPreMutationHookFailureDoesNotPoisonJournal() throws {

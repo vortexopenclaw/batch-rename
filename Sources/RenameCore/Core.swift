@@ -457,7 +457,13 @@ public struct Step: Codable {
     public var date: Date? = nil
     /// Placeholder reserved at the target of an in-flight move on volumes without exclusive rename.
     public var reserved: Identity? = nil
-    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved }
+    /// An undo of this step was started and its result is not confirmed yet.
+    public var undoing: Bool? = nil
+    /// The rename is confirmed and still in effect.
+    public var applied: Bool { done && !undone && undoing != true }
+    /// An interrupted rename or undo whose result could not be confirmed yet.
+    public var unresolved: Bool { !undone && (!done || undoing == true) }
+    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, undoing }
 }
 extension Step {
     public init(from decoder: Decoder) throws {
@@ -473,9 +479,11 @@ extension Step {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         date = try c.decodeIfPresent(Date.self, forKey: .date)
         reserved = try c.decodeIfPresent(Identity.self, forKey: .reserved)
+        undoing = try c.decodeIfPresent(Bool.self, forKey: .undoing)
     }
 }
 /// Snapshot format. Version 1 stays readable by 0.1.x: fields are only ever added as optional.
+/// `undoing` and `recoveryRequired` are only read, from journals written before 0.1.5.
 struct Journal: Codable { var version = 1; var steps: [Step] = []; var undoing = false; var recoveryRequired: String? = nil; var merged: UUID? = nil }
 /// Append-only records in `<journal>.log`, merged into the snapshot at compaction.
 enum LogRecord: Codable {
@@ -483,9 +491,20 @@ enum LogRecord: Codable {
     case intent(Step)
     case done(UUID)
     case undone(UUID)
+    /// Before 0.1.5: some step is being undone, without naming it.
     case undoing(Bool)
+    /// Before 0.1.5: blocked the engine until manual recovery.
     case recovery(String)
     case reserved(UUID, Identity?)
+    case undoingStep(UUID, Bool)
+}
+/// Why a move did not complete.
+struct MoveFailure: LocalizedError {
+    /// The move may have happened: only a later look at both names can tell.
+    var uncertain = false
+    let message: String
+    var errorDescription: String? { message }
+    init(_ message: String, uncertain: Bool = false) { self.message = message; self.uncertain = uncertain }
 }
 public struct ApplyOutcome: Equatable, Sendable {
     /// User items completed (a case-only rename counts once).
@@ -517,10 +536,12 @@ public final class Engine {
     // Internal deterministic test seam, after the final identity check
     // (after the reservation on volumes without exclusive rename).
     var beforeRename: (() throws -> Void)?
+    // Test seam between the rename and its verification.
+    var afterRename: (() -> Void)?
     public var steps: [Step] { journal.steps }
     public var completedPaths: [String: Identity] {
         var paths: [String: Identity] = [:]
-        for step in journal.steps where step.done && !step.undone {
+        for step in journal.steps where step.applied {
             if step.identity.folder {
                 let prefix = step.source + "/"
                 let moved = paths.filter { $0.key.hasPrefix(prefix) }
@@ -531,7 +552,7 @@ public final class Engine {
         }
         return paths
     }
-    public var canUndo: Bool { journal.steps.contains { $0.done && !$0.undone } }
+    public var canUndo: Bool { journal.steps.contains(where: \.applied) }
     /// Newest first.
     public var history: [BatchSummary] {
         var order: [UUID] = [], members: [UUID: [Step]] = [:]
@@ -547,7 +568,7 @@ public final class Engine {
                 let origin = Self.isTemporary(step.source) ? (steps.first { $0.destination == step.source }?.source ?? step.source) : step.source
                 return (from: name(origin), to: name(step.destination))
             }
-            return BatchSummary(id: batch, date: steps.first?.date, count: items.count, examples: examples, applied: steps.contains { $0.done && !$0.undone })
+            return BatchSummary(id: batch, date: steps.first?.date, count: items.count, examples: examples, applied: steps.contains(where: \.applied))
         }
     }
     public init(journalURL: URL) throws {
@@ -561,9 +582,11 @@ public final class Engine {
             guard journal.version == 1 else { throw RenameError("Unsupported journal version.") }
             rebuildPositions()
             try replayLog()
+            adoptLegacyState()
             // Compaction also assigns identifiers to steps from older journals and prunes history.
             try compact(force: true)
-            try reconcile()
+            // An unresolved step stays in the journal and is looked at again before later work.
+            try? reconcile()
             try compact()
         } catch {
             if logFD >= 0 { close(logFD); logFD = -1 }
@@ -649,12 +672,30 @@ public final class Engine {
         case .done(let id):
             if let i = positions[id] { journal.steps[i].done = true; journal.steps[i].reserved = nil }
         case .undone(let id):
-            if let i = positions[id] { journal.steps[i].undone = true; journal.steps[i].reserved = nil }
+            if let i = positions[id] { journal.steps[i].undone = true; journal.steps[i].undoing = nil; journal.steps[i].reserved = nil }
+            journal.undoing = false
         case .undoing(let value): journal.undoing = value
         case .recovery(let reason): journal.recoveryRequired = reason
         case .reserved(let id, let placeholder):
             if let i = positions[id] { journal.steps[i].reserved = placeholder }
+        case .undoingStep(let id, let value):
+            if let i = positions[id] {
+                journal.steps[i].undoing = value ? true : nil
+                if !value { journal.steps[i].reserved = nil }
+            }
         }
+    }
+    /// Older journals blocked the engine as a whole. Hand their state to the steps concerned,
+    /// which then resolve one by one.
+    private func adoptLegacyState() {
+        journal.recoveryRequired = nil
+        guard journal.undoing else { return }
+        journal.undoing = false
+        // A reservation names the step. Otherwise it was the newest applied one, or a case hop
+        // being rolled back; marking a step that was not being undone resolves to no change.
+        let applied = journal.steps.indices.filter { journal.steps[$0].applied }
+        let named = applied.filter { journal.steps[$0].reserved != nil }
+        for i in named.isEmpty ? Array(applied.suffix(1)) + applied.filter(isStrandedHop) : named { journal.steps[i].undoing = true }
     }
     /// Durably appends one record (fsync), then applies it in memory.
     private func record(_ record: LogRecord) throws {
@@ -708,166 +749,213 @@ public final class Engine {
 
     // MARK: Recovery
 
-    private func ambiguous(_ what: String) -> RenameError { RenameError("Interrupted \(what) is ambiguous. Preserve the journal and inspect files.") }
+    /// What a journaled name holds right now.
+    private enum Found { case item(Identity), other(Identity), absent, unknown }
+    private func look(_ path: String, in fd: Int32, for step: Step) -> Found {
+        var s = stat()
+        guard fstatat(fd, (path as NSString).lastPathComponent, &s, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? .absent : .unknown }
+        // Location identity only: a content edit does not change which entry it is.
+        let id = Identity(s)
+        return id.sameLocation(step.identity) ? .item(id) : .other(id)
+    }
+    /// Opens the folder a step worked in. Fails when its disk or folder is unavailable or was replaced.
+    private func openParent(_ step: Step) throws -> Int32 {
+        let path = (step.source as NSString).deletingLastPathComponent
+        let fd: Int32
+        do { fd = try directoryFD(path) } catch { throw MoveFailure(error.localizedDescription) }
+        var s = stat()
+        guard fstat(fd, &s) == 0, Identity(s) == step.parent else {
+            close(fd)
+            throw MoveFailure("The folder was replaced or its disk is not connected: \(path)")
+        }
+        return fd
+    }
+    /// Settles interrupted steps one at a time. A step whose folder is unavailable, or whose
+    /// item is at neither name, is left as it is without affecting any other work.
     private func reconcile() throws {
-        if let reason = journal.recoveryRequired { throw RenameError(reason) }
-        // Only a single boundary can be interrupted: serial execution persists every step.
-        // Location identity only: a content edit after the crash does not change which entry it is.
-        if journal.undoing {
-            if let i = journal.steps.lastIndex(where: { $0.done && !$0.undone }) {
-                let s = journal.steps[i]
-                let src = try? Identity.read(s.source), dst = try? Identity.read(s.destination)
-                let srcIsItem = src?.sameLocation(s.identity) == true, dstIsItem = dst?.sameLocation(s.identity) == true
-                if let placeholder = s.reserved {
-                    if srcIsItem && dst == nil { try record(.undone(s.id)) }
-                    else if dstIsItem && src == nil { try record(.reserved(s.id, nil)) }
-                    else if dstIsItem && isPlaceholder(s.source, placeholder) {
-                        try removePlaceholder(s.source, placeholder); try record(.reserved(s.id, nil))
-                    } else { throw ambiguous("undo") }
-                } else {
-                    if srcIsItem && dst == nil { try record(.undone(s.id)) }
-                    else if !dstIsItem { throw ambiguous("undo") }
-                }
-            }
-            try record(.undoing(false))
-        }
-        if let i = journal.steps.lastIndex(where: { !$0.done && !$0.undone }) {
-            let s = journal.steps[i]
-            let src = try? Identity.read(s.source), dst = try? Identity.read(s.destination)
-            let srcIsItem = src?.sameLocation(s.identity) == true, dstIsItem = dst?.sameLocation(s.identity) == true
-            if dstIsItem && src == nil { try record(.done(s.id)) }
-            else if let placeholder = s.reserved {
-                if srcIsItem && dst == nil { try record(.undone(s.id)) }
-                else if srcIsItem && isPlaceholder(s.destination, placeholder) {
-                    try removePlaceholder(s.destination, placeholder); try record(.undone(s.id))
-                } else { throw ambiguous("rename") }
-            }
-            else if srcIsItem && !dstIsItem { try record(.undone(s.id)) }
-            else { throw ambiguous("rename") }
-        }
+        for i in journal.steps.indices where journal.steps[i].unresolved { try resolve(i) }
         // A first case-change hop without its completed follow-up returns to the original name.
-        for i in journal.steps.indices where isStrandedHop(i) {
-            do { try undoStep(i) } catch {
-                // A non-mutating failure keeps the hop in history so Undo can retry it.
-                if journal.recoveryRequired != nil { throw error }
-            }
+        // A failure keeps the hop in history so the next attempt or Undo can retry it.
+        for i in journal.steps.indices where isStrandedHop(i) { try? undoStep(i) }
+    }
+    private func resolve(_ i: Int) throws {
+        let s = journal.steps[i]
+        guard let fd = try? openParent(s) else { return }
+        defer { close(fd) }
+        let source = look(s.source, in: fd, for: s), destination = look(s.destination, in: fd, for: s)
+        /// Only the exact empty placeholder this engine created is ever removed.
+        func clear(_ found: Found, _ path: String) -> Bool {
+            guard case .other(let id) = found, let placeholder = s.reserved, Self.isPlaceholder(id, placeholder) else { return true }
+            return (try? removePlaceholder(path, placeholder, in: fd)) != nil
+        }
+        switch (source, destination) {
+        case (.unknown, _), (_, .unknown): return
+        case (.item, .item): if s.done { try record(.undoingStep(s.id, false)) } // Hard links: nothing moved back.
+        case (.item, _):
+            if s.done || clear(destination, s.destination) { try record(.undone(s.id)) }
+        case (_, .item):
+            if !s.done { try record(.done(s.id)) }
+            else if clear(source, s.source) { try record(.undoingStep(s.id, false)) }
+        default: return // Moved or deleted by someone else: never guess.
         }
     }
     private func isStrandedHop(_ i: Int) -> Bool {
         let s = journal.steps[i]
-        guard s.done && !s.undone && Self.isTemporary(s.destination) else { return false }
-        return !journal.steps.contains(where: { $0.batch == s.batch && $0.source == s.destination && $0.done && !$0.undone })
+        guard s.applied && Self.isTemporary(s.destination) else { return false }
+        // An unresolved follow-up may have moved the item on.
+        return !journal.steps.contains(where: { $0.batch == s.batch && $0.source == s.destination && !$0.undone })
     }
-    private func isPlaceholder(_ path: String, _ placeholder: Identity) -> Bool {
-        guard let current = try? Identity.read(path), current == placeholder else { return false }
-        if current.folder { return (try? directoryNames(path).isEmpty) == true }
-        return current.kind == UInt16(S_IFREG) && current.size == 0
+    /// FAT and exFAT invent a new inode for an empty file at every mount. The journaled name,
+    /// emptiness, and creation and modification times still identify the one made here.
+    private static func isPlaceholder(_ found: Identity, _ placeholder: Identity) -> Bool {
+        guard placeholder.size == 0, found.size == 0, !found.link else { return false }
+        if found == placeholder { return true }
+        let invented = UInt64.max / 2
+        return found.kind == UInt16(S_IFREG) && found.kind == placeholder.kind && found.device == placeholder.device && found.inode > invented && placeholder.inode > invented
+            && found.birth == placeholder.birth && found.nanos == placeholder.nanos
+            && found.modified == placeholder.modified && found.modifiedNanos == placeholder.modifiedNanos
     }
-    private func removePlaceholder(_ path: String, _ placeholder: Identity) throws {
-        let fd = try directoryFD((path as NSString).deletingLastPathComponent)
-        defer { close(fd) }
+    private func removePlaceholder(_ path: String, _ placeholder: Identity, in fd: Int32) throws {
         let name = (path as NSString).lastPathComponent
         var s = stat()
-        guard fstatat(fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, Identity(s) == placeholder,
+        // rmdir refuses a folder that is no longer empty.
+        guard fstatat(fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, Self.isPlaceholder(Identity(s), placeholder),
               unlinkat(fd, name, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else {
-            throw RenameError("Cannot remove reserved placeholder \(path): \(errnoText(errno))")
+            throw MoveFailure("Cannot remove reserved placeholder \(path): \(errnoText(errno))")
         }
-        guard fsync(fd) == 0 else { throw RenameError("Directory sync failed; relaunch to reconcile.") }
+        guard fsync(fd) == 0 else { throw MoveFailure("Directory sync failed: \(path)") }
     }
 
     // MARK: Moves
 
-    private func move(_ s: Step, undo: Bool, mutated: inout Bool) throws {
+    /// A checked move holding its parent folder open.
+    private struct Move { let fd: Int32; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool }
+    /// Errors after which a rename may still have reached the disk.
+    private static let uncertainErrors: Set<Int32> = [EIO, ENXIO, ENODEV, EINTR, ETIMEDOUT, ESTALE, EBADF, ENOTCONN, ECONNRESET, EPIPE]
+
+    /// Validates a move without changing anything. The caller closes `fd`.
+    private func prepare(_ s: Step, undo: Bool) throws -> Move {
         let source = undo ? s.destination : s.source, destination = undo ? s.source : s.destination
-        let parentURL = URL(fileURLWithPath: source).deletingLastPathComponent()
-        let fd = try directoryFD(parentURL.path)
-        defer { close(fd) }
-        let sourceName = URL(fileURLWithPath: source).lastPathComponent
-        let destinationName = URL(fileURLWithPath: destination).lastPathComponent
-        var ps = stat(), ss = stat()
-        guard fstat(fd, &ps) == 0, Identity(ps) == s.parent,
-              fstatat(fd, sourceName, &ss, AT_SYMLINK_NOFOLLOW) == 0, Identity(ss) == s.identity else { throw RenameError("File or parent changed since preview: \(source)") }
-        let capability = try parentURL.resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey])
-        if capability.volumeSupportsExclusiveRenaming == true {
+        let fd = try openParent(s)
+        do {
+            let move = Move(fd: fd, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
+                            exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent))
+            try checkSource(move, s)
+            return move
+        } catch { close(fd); throw error }
+    }
+    private func exclusiveRename(in folder: String) throws -> Bool {
+        do { return try URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming == true }
+        catch { throw MoveFailure(error.localizedDescription) }
+    }
+    private func checkSource(_ m: Move, _ s: Step) throws {
+        var current = stat()
+        guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw MoveFailure("Cannot find \(m.source): \(errnoText(errno))") }
+        guard Identity(current) == s.identity else { throw MoveFailure("The file changed: \(m.source)") }
+    }
+    private func perform(_ m: Move, _ s: Step) throws {
+        if m.exclusive {
             // Darwin has no inode-conditional rename. RENAME_EXCL protects the destination,
             // not source identity. Keep this gap small, then detect substitution below.
-            try beforeRename?()
-            guard renameatx_np(fd, sourceName, fd, destinationName, UInt32(RENAME_EXCL)) == 0 else { throw RenameError("Rename stopped: \(errnoText(errno)) · \(source)") }
-        } else {
-            try reserveAndRename(s, fd: fd, sourceName: sourceName, destinationName: destinationName, source: source, destination: destination)
+            try checkSource(m, s)
+            try callBeforeRename()
+            guard renameatx_np(m.fd, m.sourceName, m.fd, m.destinationName, UInt32(RENAME_EXCL)) == 0 else { throw renameFailure(m) }
+        } else { try reserveAndRename(m, s) }
+        afterRename?()
+        // From here the item has moved. A check that cannot run proves nothing, and an observed
+        // substitute must not be raced back. Both leave the step for `reconcile` to settle.
+        var moved = stat(), parent = stat()
+        guard fstatat(m.fd, m.destinationName, &moved, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw MoveFailure("Could not confirm the rename because the disk or folder stopped responding (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true)
         }
-        mutated = true
-        var moved = stat()
-        let destinationMatches = fstatat(fd, destinationName, &moved, AT_SYMLINK_NOFOLLOW) == 0 && Identity(moved) == s.identity
-        let pathFD = try? directoryFD(parentURL.path)
-        var pathStat = stat()
-        let parentMatches = pathFD.map { fstat($0, &pathStat) == 0 && Identity(pathStat) == s.parent } ?? false
-        if let pathFD { close(pathFD) }
-        guard destinationMatches && parentMatches else {
-            // Never guess or race another rename to roll back an unexpected entry.
-            // Persist a manual-recovery classification so reload cannot certify this move.
-            let reason = "Identity changed during rename: \(source) → \(destination). Files were left in place; preserve the journal and inspect both paths before recovery."
-            try record(.recovery(reason))
-            throw RenameError(reason)
+        guard Identity(moved) == s.identity else {
+            throw MoveFailure("Another item took this file's place during the rename. Files were left in place: \(m.source) → \(m.destination)", uncertain: true)
+        }
+        guard let pathFD = try? directoryFD((m.source as NSString).deletingLastPathComponent) else {
+            throw MoveFailure("Could not confirm the rename because its folder is no longer available. It will be checked again later: \(m.source)", uncertain: true)
+        }
+        defer { close(pathFD) }
+        guard fstat(pathFD, &parent) == 0, Identity(parent) == s.parent else {
+            throw MoveFailure("The folder was replaced during the rename. Files were left in place: \(m.source) → \(m.destination)", uncertain: true)
         }
         // Post-checks detect observed races only; hostile concurrent namespace changes
         // after a check cannot be excluded, and a batch is not atomic.
-        guard fsync(fd) == 0 else { throw RenameError("Directory sync failed; relaunch to reconcile.") }
+        guard fsync(m.fd) == 0 else { throw MoveFailure("Could not save the rename to disk (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true) }
+    }
+    private func callBeforeRename() throws {
+        do { try beforeRename?() } catch { throw MoveFailure(error.localizedDescription) }
+    }
+    private func renameFailure(_ m: Move) -> MoveFailure {
+        let code = errno
+        return MoveFailure("Rename stopped: \(errnoText(code)) · \(m.source)", uncertain: Self.uncertainErrors.contains(code))
     }
     /// FAT-family fallback: plain rename() overwrites, so first create the destination
     /// exclusively, journal it, re-check both ends, then rename over that placeholder.
-    private func reserveAndRename(_ s: Step, fd: Int32, sourceName: String, destinationName: String, source: String, destination: String) throws {
+    private func reserveAndRename(_ m: Move, _ s: Step) throws {
         if s.identity.folder {
-            guard mkdirat(fd, destinationName, 0o700) == 0 else { throw RenameError("Rename stopped: \(errnoText(errno)) · \(source)") }
+            guard mkdirat(m.fd, m.destinationName, 0o700) == 0 else { throw renameFailure(m) }
         } else {
-            let created = openat(fd, destinationName, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-            guard created >= 0 else { throw RenameError("Rename stopped: \(errnoText(errno)) · \(source)") }
+            let created = openat(m.fd, m.destinationName, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard created >= 0 else { throw renameFailure(m) }
             close(created)
         }
         var rs = stat()
-        let placeholder: Identity? = fstatat(fd, destinationName, &rs, AT_SYMLINK_NOFOLLOW) == 0 ? Identity(rs) : nil
-        func discard() {
+        let placeholder: Identity? = fstatat(m.fd, m.destinationName, &rs, AT_SYMLINK_NOFOLLOW) == 0 ? Identity(rs) : nil
+        /// Whether the placeholder is known to be gone.
+        func discard() -> Bool {
+            guard let placeholder else { return false }
             var cs = stat()
-            if let placeholder, fstatat(fd, destinationName, &cs, AT_SYMLINK_NOFOLLOW) == 0, Identity(cs) == placeholder {
-                unlinkat(fd, destinationName, placeholder.folder ? AT_REMOVEDIR : 0)
-                fsync(fd)
+            guard fstatat(m.fd, m.destinationName, &cs, AT_SYMLINK_NOFOLLOW) == 0 else {
+                // A forced unmount also reports ENOENT, which proves nothing.
+                guard errno == ENOENT, let again = try? openParent(s) else { return false }
+                close(again)
+                return true
             }
-            try? record(.reserved(s.id, nil))
+            guard Identity(cs) == placeholder else { return true }
+            guard unlinkat(m.fd, m.destinationName, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else { return false }
+            fsync(m.fd)
+            return true
         }
         do {
-            guard let placeholder else { throw RenameError("Cannot inspect reserved destination: \(destination)") }
+            guard let placeholder else { throw MoveFailure("Cannot inspect reserved destination: \(m.destination)") }
             try record(.reserved(s.id, placeholder))
-            try beforeRename?()
-            var cs = stat(), cp = stat()
-            guard fstatat(fd, sourceName, &cs, AT_SYMLINK_NOFOLLOW) == 0, Identity(cs) == s.identity else { throw RenameError("File or parent changed since preview: \(source)") }
-            guard fstatat(fd, destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, Identity(cp) == placeholder else { throw RenameError("Destination changed while reserved; nothing was overwritten: \(destination)") }
-            guard renameat(fd, sourceName, fd, destinationName) == 0 else { throw RenameError("Rename stopped: \(errnoText(errno)) · \(source)") }
-        } catch { discard(); throw error }
+            try callBeforeRename()
+            var cp = stat()
+            try checkSource(m, s)
+            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, Identity(cp) == placeholder else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
+            guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
+        } catch {
+            // Keep the reservation journaled until its placeholder is known to be gone.
+            guard discard() else { throw MoveFailure(error.localizedDescription, uncertain: true) }
+            throw error
+        }
     }
     @discardableResult
-    private func execute(_ source: String, _ destination: String, _ item: Entry, _ batch: UUID, _ date: Date, mutated: inout Bool) throws -> UUID {
-        guard try Identity.read(source) == item.identity else { throw RenameError("Source changed before journaling: \(source)") }
+    private func execute(_ source: String, _ destination: String, _ item: Entry, _ batch: UUID, _ date: Date) throws -> UUID {
         let step = Step(source: source, destination: destination, identity: item.identity, parent: item.parent, batch: batch, date: date)
+        let move = try prepare(step, undo: false)
+        defer { close(move.fd) }
         try record(.intent(step))
-        do { try move(step, undo: false, mutated: &mutated) }
+        do { try perform(move, step) }
         catch {
-            if !mutated { try record(.undone(step.id)) }
+            if (error as? MoveFailure)?.uncertain != true { try record(.undone(step.id)) }
             throw error
         }
         try record(.done(step.id))
         return step.id
     }
     private func undoStep(_ i: Int) throws {
-        try record(.undoing(true))
-        var mutated = false
-        do { try move(journal.steps[i], undo: true, mutated: &mutated) }
+        let step = journal.steps[i]
+        // Nothing is journaled unless the undo can start.
+        let move = try prepare(step, undo: true)
+        defer { close(move.fd) }
+        try record(.undoingStep(step.id, true))
+        do { try perform(move, step) }
         catch {
-            // A rejected syscall or validation did not mutate the namespace.
-            // Retain completed history without poisoning reload reconciliation.
-            if !mutated { try record(.undoing(false)) }
+            if (error as? MoveFailure)?.uncertain != true { try record(.undoingStep(step.id, false)) }
             throw error
         }
-        try record(.undone(journal.steps[i].id)); try record(.undoing(false))
+        try record(.undone(step.id))
     }
     @discardableResult
     public func apply(_ plan: [PlanItem], cancelled: () -> Bool = { false }, beforeMove: ((PlanItem) throws -> Void)? = nil, progress: ((Int, Int) -> Void)? = nil) throws -> ApplyOutcome {
@@ -908,18 +996,14 @@ public final class Engine {
             if filesystemNameKey(sourceName) == filesystemNameKey(destinationName),
                let id = try? Identity.read(item.destination), id == item.entry.identity {
                 let temporary = (item.entry.path as NSString).deletingLastPathComponent + "/" + Self.temporaryPrefix + UUID().uuidString
-                var first = false, second = false
-                let hop = try execute(item.entry.path, temporary, item.entry, batch, date, mutated: &first)
-                do { try execute(temporary, item.destination, item.entry, batch, date, mutated: &second) }
+                let hop = try execute(item.entry.path, temporary, item.entry, batch, date)
+                do { try execute(temporary, item.destination, item.entry, batch, date) }
                 catch {
                     // Never strand the item under the temporary name.
-                    if !second, let i = positions[hop] { try? undoStep(i) }
+                    if let i = positions[hop], isStrandedHop(i) { try? undoStep(i) }
                     throw error
                 }
-            } else {
-                var mutated = false
-                try execute(item.entry.path, item.destination, item.entry, batch, date, mutated: &mutated)
-            }
+            } else { try execute(item.entry.path, item.destination, item.entry, batch, date) }
             renamed += 1
             progress?(renamed, plan.count)
         }
@@ -930,7 +1014,7 @@ public final class Engine {
     public func undo(progress: ((Int, Int) -> Void)? = nil) throws -> ApplyOutcome {
         defer { try? compact() }
         try reconcile()
-        guard let batch = journal.steps.last(where: { $0.done && !$0.undone })?.batch else { return ApplyOutcome(renamed: 0, total: 0, cancelled: false) }
+        guard let batch = journal.steps.last(where: \.applied)?.batch else { return ApplyOutcome(renamed: 0, total: 0, cancelled: false) }
         return try undo(through: batch, progress: progress)
     }
     /// Undoes every newer applied batch, then `batchID`, stopping at the first failure.
@@ -942,12 +1026,12 @@ public final class Engine {
         guard let position = applied.firstIndex(of: batchID) else { throw RenameError("That batch is no longer in undo history.") }
         let targets = Array(applied[...position])
         let targetSet = Set(targets)
-        let total = journal.steps.filter { targetSet.contains($0.batch) && $0.done && !$0.undone && !Self.isTemporary($0.source) }.count
+        let total = journal.steps.filter { targetSet.contains($0.batch) && $0.applied && !Self.isTemporary($0.source) }.count
         var restored = 0
         progress?(0, total)
         for batch in targets {
             // Restore ancestors before children within each batch.
-            for i in journal.steps.indices.reversed() where journal.steps[i].batch == batch && journal.steps[i].done && !journal.steps[i].undone {
+            for i in journal.steps.indices.reversed() where journal.steps[i].batch == batch && journal.steps[i].applied {
                 try undoStep(i)
                 if !Self.isTemporary(journal.steps[i].source) { restored += 1; progress?(restored, total) }
             }
