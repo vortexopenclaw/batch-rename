@@ -235,7 +235,7 @@ public enum UpdateTransactions {
     }
     static let remnants = ["release.zip", "install", "stage"]
     /// Small files that mean nothing once an attempt has replaced nothing.
-    static let attemptRecords: Set<String> = ["plan.json", "ready", "original-info.plist", "original-code.sha256", recoveryMarker]
+    static let attemptRecords: Set<String> = ["plan.json", "ready", "original-info.plist", "original-code.sha256", UpdateHandoff.failureFile, recoveryMarker]
     static let failedAttemptAge: TimeInterval = 24 * 60 * 60
     /// Removes the leftovers of attempts that replaced nothing, once nothing in them has changed for a day.
     /// Anything unknown stays: a backup, an acknowledgment, another app's or an unreadable plan, or extra files.
@@ -403,6 +403,32 @@ public enum UpdateInstaller {
 /// The steps between the app that is quitting and the helper that replaces it.
 public enum UpdateHandoff {
     static let readyFile = "ready"
+    static let failureFile = "failure.txt"
+    /// Generous, because a slow Mac verifies the archive and signature first. A helper that stops ends the wait at once.
+    public static let readyTimeout: TimeInterval = 60
+    /// Run by the app after starting the helper. Throws the helper's own reason when there is one.
+    public static func waitUntilReady(_ transaction: URL, timeout: TimeInterval = readyTimeout, isRunning: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(timeout)
+        while true {
+            // Sampled first, so files written just before the helper exited are still seen.
+            let running = isRunning()
+            if !UpdateTransactions.isMissing(transaction.appendingPathComponent(readyFile)) { return }
+            if let reason = try? String(contentsOf: transaction.appendingPathComponent(failureFile), encoding: .utf8), !reason.isEmpty { throw RenameError(reason) }
+            guard running else { throw RenameError("The update helper stopped before it could check this app. Nothing was changed. Try again.") }
+            guard Date() < end else { throw RenameError("The update helper took too long to start. Nothing was changed. Try again.") }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+    /// Run by a failing helper. True when the app that started it is still waiting and shows the reason,
+    /// so the helper must exit without an alert. After `ready` the app is quitting and the helper reports.
+    public static func leaveFailureToApp(_ reason: String, transaction: URL?, parentPath: String?, ownPath: String?) -> Bool {
+        guard let parentPath, parentPath == ownPath else { return false }
+        guard let transaction else { return true }
+        guard UpdateTransactions.isMissing(transaction.appendingPathComponent(readyFile)) else { return false }
+        // If this cannot be written, the app still reports that the helper stopped.
+        try? Data(reason.utf8).write(to: transaction.appendingPathComponent(failureFile), options: .atomic)
+        return true
+    }
     /// Tells the app it may quit. The records that allow reopening it are written first,
     /// because any later check can fail after the app has quit.
     public static func announceReady(original: URL, transaction: URL, token: String) throws {

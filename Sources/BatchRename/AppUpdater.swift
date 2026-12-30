@@ -73,13 +73,11 @@ struct InstallPlan: Codable {
                     UpdateTransactions.discard(transaction)
                     throw error
                 }
-                for _ in 0..<100 {
-                    if FileManager.default.fileExists(atPath: transaction.appendingPathComponent("ready").path) { break }
-                    guard process.isRunning else { throw RenameError("Update helper could not validate this app. Original retained.") }
-                    try await Task.sleep(nanoseconds: 100_000_000)
-                }
-                guard FileManager.default.fileExists(atPath: transaction.appendingPathComponent("ready").path) else {
-                    process.terminate(); throw RenameError("Update helper did not become ready. Original retained.")
+                do { try await UpdateHandoff.waitUntilReady(transaction) { process.isRunning } }
+                catch {
+                    // Nothing was replaced: the helper only does that after this app has quit.
+                    if await Self.stop(process), !UpdateTransactions.hasBackup(transaction) { UpdateTransactions.discard(transaction) }
+                    throw error
                 }
                 NSApplication.shared.terminate(nil)
             } catch {
@@ -89,6 +87,15 @@ struct InstallPlan: Codable {
                 let alert = NSAlert(); alert.messageText = "Update not installed"; alert.informativeText = error.localizedDescription; alert.runModal()
             }
         }
+    }
+    /// True once the helper has exited.
+    private static func stop(_ process: Process) async -> Bool {
+        if process.isRunning { process.terminate() }
+        for attempt in 0..<50 where process.isRunning {
+            if attempt == 25 { kill(process.processIdentifier, SIGKILL) }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return !process.isRunning
     }
     // Invalid fixture configuration must never fall back to the user's undo history.
     nonisolated static func loadFixtureJournal(bundle: Bundle = .main) throws -> URL? {
@@ -195,26 +202,33 @@ struct InstallPlan: Codable {
     }
     @MainActor static func installFailed(_ path: String, error: Error) {
         var detail = error.localizedDescription
-        if let plan = validatedPlan(path) {
+        let plan = validatedPlan(path)
+        if UpdateHandoff.leaveFailureToApp(detail, transaction: plan?.transaction, parentPath: UpdateProcesses.path(of: getppid()), ownPath: UpdateProcesses.path(of: getpid())) {
+            fputs("Update install failed: \(detail)\n", stderr); return
+        }
+        let replaced = plan.map { UpdateTransactions.hasBackup($0.transaction) } ?? false
+        var appShowsNotice = false
+        if let plan {
             // Without previous.app nothing was replaced, so there is nothing to recover.
-            if UpdateTransactions.hasBackup(plan.transaction) {
+            if replaced {
                 detail += "\n\nYour previous version is saved in \(plan.transaction.path). To restore it, quit all Batch Rename windows, then move previous.app back to \(plan.original.path)."
-                UpdateTransactions.recordRecovery(detail, in: plan.transaction)
+                appShowsNotice = UpdateTransactions.recordRecovery(detail, in: plan.transaction)
             }
             // Reopen the original if it was never replaced or replace() restored it. Never open the candidate.
             // -n, because LaunchServices could otherwise activate this helper instead.
             let others = UpdateProcesses.otherInstance(of: plan.original, allowed: [getpid()], registered: registeredInstances(plan.original))
             if UpdateHandoff.canReopen(plan.original, transaction: plan.transaction, others: others) {
-                try? UpdateInstaller.run("/usr/bin/open", ["-g", "-n", plan.original.path])
-            }
+                do { try UpdateInstaller.run("/usr/bin/open", ["-g", "-n", plan.original.path]) } catch { appShowsNotice = false }
+            } else { appShowsNotice = false }
         }
         fputs("Update install failed: \(detail)\n", stderr)
+        // The reopened app shows the recorded notice, so a second alert here would repeat it.
         // Fixture runs persist the same notice without presenting a modal dialog or stealing focus.
-        if fixtureJournal != nil { return }
-        let alert = NSAlert(); alert.messageText = "Update needs attention"; alert.informativeText = detail
+        if appShowsNotice || fixtureJournal != nil { return }
+        let alert = NSAlert(); alert.messageText = replaced ? "Update needs attention" : "Update not installed"; alert.informativeText = detail
         alert.addButton(withTitle: "OK")
-        if let plan = validatedPlan(path), UpdateTransactions.hasBackup(plan.transaction) { alert.addButton(withTitle: "Show Recovery Files") }
-        if alert.runModal() == .alertSecondButtonReturn, let plan = validatedPlan(path) {
+        if replaced { alert.addButton(withTitle: "Show Recovery Files") }
+        if alert.runModal() == .alertSecondButtonReturn, let plan {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: plan.transaction.path)
         }
     }
