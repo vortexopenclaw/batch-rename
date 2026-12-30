@@ -83,5 +83,49 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertTrue(try row(m, front).proposed.contains("F night"))
         XCTAssertEqual(try row(m, rear).proposed, rear.replacingOccurrences(of: "R.", with: "RX."))
     }
+
+    // MARK: 2. Companions keep their followed name when only the edited clip was renamed
+
+    @MainActor func testUnfinishedCompanionKeepsFollowedNameAfterCancel() async throws {
+        let f = try file(front); try file(rear)
+        let m = try await model([f], text: ", T340", companions: true)
+        m.setOverride(try row(m, front).id, to: "2026_1024_222430_004409F night, T340.MP4"); try await waitForIdle(m)
+        try await apply(m, cancelAfter: 1)
+        XCTAssertTrue(try row(m, front).done)
+        XCTAssertEqual(try row(m, rear).proposed, "2026_1024_222430_004409R night, T340.MP4")
+        m.apply(); try await waitForIdle(m)
+        XCTAssertTrue(exists(root.appendingPathComponent("2026_1024_222430_004409R night, T340.MP4").path))
+    }
+    @MainActor func testBlockedCompanionKeepsFollowedNameAfterCollision() async throws {
+        let f = try file(front); try file(rear)
+        let taken = try file("2026_1024_222430_004409R night, T340.MP4", in: root)
+        let m = try await model([f], text: ", T340", companions: true)
+        m.setOverride(try row(m, front).id, to: "2026_1024_222430_004409F night, T340.MP4"); try await waitForIdle(m)
+        m.apply(); try await waitForIdle(m)
+        XCTAssertTrue(try row(m, front).done)
+        XCTAssertEqual(try row(m, rear).proposed, "2026_1024_222430_004409R night, T340.MP4")
+        try FileManager.default.removeItem(atPath: taken)
+        m.rebuild(); try await waitForIdle(m)
+        m.apply(); try await waitForIdle(m)
+        XCTAssertEqual(try String(contentsOfFile: taken, encoding: .utf8), rear)
+    }
+    @MainActor func testUnfinishedCompanionStaysListedAfterRescanAndUndo() async throws {
+        let f = try file(front); try file(rear); let other = try file("other.MP4")
+        let m = try await model([f], text: ", T340", companions: true)
+        try await apply(m, cancelAfter: 1)
+        m.add([url(other)]); try await waitForIdle(m)
+        XCTAssertFalse(try row(m, rear).done, "The renamed clip no longer matches its rear clip by name")
+        m.undo(); try await waitForIdle(m)
+        XCTAssertEqual(Set(m.rows.map(\.original)), [front, rear, "other.MP4"])
+    }
+    @MainActor func testUnfinishedCompanionStaysVisibleWhenItsTypeIsHidden() async throws {
+        let f = try file(front); try file("2026_1024_222430_004409F.THM")
+        let m = try await model([f], text: ", T340", companions: true)
+        m.setType("thm", enabled: false); try await waitForIdle(m)
+        XCTAssertEqual(m.visibleRows.count, 2)
+        try await apply(m, cancelAfter: 1)
+        XCTAssertTrue(try row(m, front).done)
+        XCTAssertEqual(m.visibleRows.count, 2); XCTAssertEqual(m.pendingCount, 1)
+    }
 }
 #endif

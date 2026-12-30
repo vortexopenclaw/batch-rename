@@ -377,14 +377,17 @@ struct PathMap {
         resetNotes(); refreshVisible(); preview()
     }
     private static func type(of entry: Entry) -> String { (entry.name as NSString).pathExtension.lowercased() }
-    private static func group(of entry: Entry) -> String {
-        (entry.path as NSString).deletingLastPathComponent + "/" + companionGroupKey(for: entry.name)
+    private static func group(_ path: String, name: String? = nil) -> String {
+        let path = path as NSString
+        return path.deletingLastPathComponent + "/" + companionGroupKey(for: name ?? path.lastPathComponent)
     }
+    /// Uses the name before renaming, so a finished clip stays grouped with its unfinished companions.
+    private static func group(of row: Row) -> String { group(row.entry.path, name: row.original) }
     private func filtered(_ rows: [Row]) -> [Row] {
         guard !disabledTypes.isEmpty else { return rows }
         let shown = { (row: Row) in !row.entry.identity.folder && !self.disabledTypes.contains(Self.type(of: row.entry)) }
-        let groups = companions ? Set(rows.filter(shown).map { Self.group(of: $0.entry) }) : []
-        return rows.filter { $0.entry.identity.folder || shown($0) || (!groups.isEmpty && groups.contains(Self.group(of: $0.entry))) }
+        let groups = companions ? Set(rows.filter(shown).map { Self.group(of: $0) }) : []
+        return rows.filter { $0.entry.identity.folder || shown($0) || (!groups.isEmpty && groups.contains(Self.group(of: $0))) }
     }
     private func refreshVisible() {
         visibleRows = filtered(rows)
@@ -438,14 +441,14 @@ struct PathMap {
         for row in rows where eligible.contains(row.id) && !row.done && !row.entry.identity.folder {
             let k = key(row.entry)
             guard let name = overrides[k], let order = editOrder[k] else { continue }
-            let group = Self.group(of: row.entry)
+            let group = Self.group(of: row)
             if (sources[group]?.order ?? Int.min) < order { sources[group] = (order, k, row.automatic, name) }
         }
         guard !sources.isEmpty else { return [:] }
         var result: [EntryKey: (name: String, source: EntryKey)] = [:]
         for row in rows where eligible.contains(row.id) && !row.done && !row.entry.identity.folder {
             let k = key(row.entry)
-            guard overrides[k] == nil, !keepAutomatic.contains(k), let source = sources[Self.group(of: row.entry)], source.key != k,
+            guard overrides[k] == nil, !keepAutomatic.contains(k), let source = sources[Self.group(of: row)], source.key != k,
                   let name = CompanionEdit.propagate(automatic: source.automatic, edited: source.name, companion: row.automatic) else { continue }
             result[k] = (name, source.key)
         }
@@ -689,6 +692,24 @@ struct PathMap {
         inventory.roots = inventory.roots.map { moves.map($0).path }
         return (updated, changed)
     }
+    /// A renamed clip no longer matches its companions by name. Any pending row that no
+    /// root would find again becomes a root itself, so the next scan keeps it.
+    private func keepCompanionsListed(_ pending: [Row]) {
+        guard companions else { return }
+        let roots = Set(inventory.roots), groups = Set(inventory.roots.map { Self.group($0) })
+        inventory.append(pending.map(\.entry.path).filter { path in
+            !groups.contains(Self.group(path)) && !PathMap.selfAndAncestors(path).contains { roots.contains(String($0)) }
+        })
+    }
+    /// Companions left behind by a cancelled, blocked, or failed rename keep the name they
+    /// followed, because the edit they followed is used up when its own row is renamed.
+    private func keepFollowedNames(_ steps: [Step]) {
+        let moves = PathMap(steps, reverse: false)
+        for (follower, followed) in companionNames(rows, eligible: Set(visibleRows.map(\.id)))
+        where moves.map(followed.source.path).renamed && !moves.map(follower.path).renamed {
+            overrides[follower] = followed.name; editOrder[follower] = editOrder[followed.source]
+        }
+    }
     func apply() {
         guard canRename, let engine else { return }
         state = .applying
@@ -715,6 +736,7 @@ struct PathMap {
         }
     }
     private func finishApply(_ result: Result<ApplyOutcome, Error>, steps: [Step], files: Int, folders: Int, total: Int) {
+        keepFollowedNames(steps)
         let remapped = remapPaths(steps, reverse: false), changed = remapped.renamed
         var updated = remapped.rows
         for i in updated.indices where changed.contains(updated[i].id) {
@@ -723,6 +745,7 @@ struct PathMap {
             updated[i].problem = nil; updated[i].problemName = nil
         }
         rows = updated
+        keepCompanionsListed(updated.filter { !$0.done })
         for step in steps { moveCompleted(from: step.source, to: step.destination, identity: step.identity) }
         refreshFrozen()
         state = .idle
@@ -766,7 +789,9 @@ struct PathMap {
     }
     private func finishUndo(_ result: Result<ApplyOutcome, Error>, undone: [Step], restored: Int) {
         // Undo runs newest step first; replay that order to map rows back.
-        rows = remapPaths(undone.reversed(), reverse: true).rows
+        let remapped = remapPaths(undone.reversed(), reverse: true)
+        rows = remapped.rows
+        keepCompanionsListed(rows.filter { !$0.done || remapped.renamed.contains($0.id) })
         usedNumbers = []
         for step in undone.reversed() { moveCompleted(from: step.destination, to: step.source, identity: nil) }
         refreshFrozen()
