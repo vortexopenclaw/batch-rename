@@ -45,7 +45,7 @@ final class NumberingReviewTests: ScratchTestCase {
     }
     @MainActor func testDraggedOrderSurvivesFolderRename() async throws {
         let trip = root.appendingPathComponent("trip")
-        try shots([("a.png", 1), ("b.png", 2), ("c.png", 3)], in: trip)
+        _ = try shots([("a.png", 1), ("b.png", 2), ("c.png", 3)], in: trip)
         let m = try await model([trip])
         move(m, "c.png", before: 0); try await waitForIdle(m)
         m.folders = true; m.files = false; try await waitForIdle(m)
