@@ -180,13 +180,17 @@ enum CompanionEdit {
         return (p, s)
     }
     /// Applies the middle of an edited name to a companion with an equally long automatic stem.
+    /// Returns nil when the edit replaced the part that tells the two apart (such as F and R):
+    /// both would get the same name.
     static func propagate(automatic: String, edited: String, companion: String) -> String? {
         let a = split(automatic), e = split(edited), c = split(companion)
         guard a.ext == e.ext else { return nil }
         let stem = Array(a.stem), new = Array(e.stem), other = Array(c.stem)
         guard other.count == stem.count else { return nil }
         let (p, s) = commonEnds(stem, new)
-        return String(other[..<p]) + String(new[p..<(new.count - s)]) + String(other[(other.count - s)...]) + c.ext
+        let result = Array(other[..<p] + new[p..<(new.count - s)] + other[(other.count - s)...])
+        guard other == stem || result != new else { return nil }
+        return String(result) + c.ext
     }
     /// Highlight ranges for a hand-edited name: the span between the common prefix and suffix.
     static func highlight(original: String, edited: String) -> (source: NSRange, replacement: NSRange) {

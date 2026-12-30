@@ -78,5 +78,20 @@ final class NumberingReviewTests: ScratchTestCase {
         m.apply(); try await waitForIdle(m)
         XCTAssertEqual(m.pendingCount, 0); XCTAssertEqual(m.message, "Renamed 2 files.")
     }
+    /// Typing a whole new name used to give every companion that same name, which blocked them all.
+    @MainActor func testWholeNewNameForOneClipDoesNotBlockItsCompanions() async throws {
+        let front = "2026_1024_222430_004409F.MP4", rear = "2026_1024_222430_004409R.MP4", urls = try shots([(front, 1), (rear, 2)])
+        for numbering in [true, false] {
+            let m = makeModel(root.appendingPathComponent("journal-\(numbering)/undo.json"))
+            m.companions = true; try await waitForIdle(m)
+            m.operation.action = numbering ? .number : .append; m.operation.text = "N"
+            m.add(urls); try await waitForIdle(m)
+            m.setOverride(try XCTUnwrap(m.rows.first { $0.original == front }).id, to: "Dinner.MP4"); try await waitForIdle(m)
+            XCTAssertEqual(m.rows.compactMap(\.issue), [])
+            XCTAssertEqual(mapping(m), ["\(front)>Dinner.MP4", "\(rear)>\(numbering ? "N 2.MP4" : "2026_1024_222430_004409RN.MP4")"])
+        }
+        // The same clip's sidecar has the same name, so it still follows.
+        XCTAssertEqual(CompanionEdit.propagate(automatic: "clipF.MP4", edited: "Dinner.MP4", companion: "clipF.LRV"), "Dinner.LRV")
+    }
 }
 #endif
