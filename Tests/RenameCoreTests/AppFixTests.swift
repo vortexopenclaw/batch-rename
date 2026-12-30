@@ -317,5 +317,23 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertEqual(ModelText.restored(3, missing: 0, failures: ["one", "two"]), "Restored 3 items. 2 items could not be restored. First problem: one")
         XCTAssertEqual(ModelText.restored(2, missing: 0, failures: []), ModelText.restored(2))
     }
+
+    // MARK: 9. Tests leave no preference files behind
+
+    func testScratchDefaultsNeverReachDisk() throws {
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Preferences")
+        let list = { Set(try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix("BatchRenameTests.") }) }
+        let before = try list(), marker = UUID().uuidString
+        let defaults = scratchDefaults(), store = SettingsStore(defaults: defaults)
+        store.recentTexts = [marker]; store.companions = true; store.presets = [Preset(name: marker, operation: operation())]
+        defaults.synchronize()
+        // Other test runs on this Mac may add files too, so look only for this marker.
+        let mine = try list().subtracting(before).filter { NSDictionary(contentsOf: folder.appendingPathComponent($0))?["RecentTexts"] as? [String] == [marker] }
+        XCTAssertEqual(mine, [])
+        let again = SettingsStore(defaults: defaults)
+        XCTAssertEqual(again.recentTexts, [marker]); XCTAssertTrue(again.companions); XCTAssertEqual(again.presets.map(\.name), [marker])
+        XCTAssertEqual(SettingsStore(defaults: scratchDefaults()).recentTexts, [])
+        XCTAssertNil(UserDefaults.standard.stringArray(forKey: "RecentTexts"))
+    }
 }
 #endif
