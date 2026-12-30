@@ -640,6 +640,8 @@ public final class Engine {
     // Internal deterministic test seam, after the final identity check
     // (after the reservation on volumes without exclusive rename).
     var beforeRename: (() throws -> Void)?
+    // Test seam between creating a placeholder and journaling it.
+    var afterReserve: (() -> Void)?
     // Test seam between the rename and its verification.
     var afterRename: (() -> Void)?
     public var steps: [Step] { journal.steps }
@@ -947,7 +949,7 @@ public final class Engine {
         let source = look(s.source, in: parent), destination = look(s.destination, in: parent)
         /// Only the exact empty placeholder this engine created is ever removed.
         func clear(_ found: Found, _ path: String) -> Bool {
-            guard case .other(let id) = found, let placeholder = s.reserved, Self.isPlaceholder(id, placeholder) else { return true }
+            guard case .other(let id) = found, let placeholder = s.reserved ?? (isMarked(path, s, in: parent) ? id : nil), Self.isPlaceholder(id, placeholder) else { return true }
             return (try? removePlaceholder(path, placeholder, in: parent)) != nil
         }
         switch (source, destination) {
@@ -979,6 +981,17 @@ public final class Engine {
         return found.kind == UInt16(S_IFREG) && found.kind == placeholder.kind && found.device == placeholder.device && found.inode > invented && placeholder.inode > invented
             && found.birth == placeholder.birth && found.nanos == placeholder.nanos
             && found.modified == placeholder.modified && found.modifiedNanos == placeholder.modifiedNanos
+    }
+    /// Modification time given to a step's placeholders, so that a crash before the reservation
+    /// is journaled still leaves them recognizable. Even seconds from 1980 on fit FAT.
+    private static func mark(_ s: Step) -> Int {
+        let id = s.id.uuid
+        return 315_619_200 + 2 * (Int(id.0) << 20 | Int(id.1) << 12 | Int(id.2) << 4 | Int(id.3) >> 4)
+    }
+    private func isMarked(_ path: String, _ step: Step, in parent: Parent) -> Bool {
+        var s = stat()
+        return fstatat(parent.fd, (path as NSString).lastPathComponent, &s, AT_SYMLINK_NOFOLLOW) == 0
+            && s.st_mtimespec.tv_sec == Self.mark(step) && s.st_mtimespec.tv_nsec == 0
     }
     private func removePlaceholder(_ path: String, _ placeholder: Identity, in parent: Parent) throws {
         let name = (path as NSString).lastPathComponent
@@ -1078,8 +1091,11 @@ public final class Engine {
             guard created >= 0 else { throw renameFailure(m) }
             close(created)
         }
+        let mark = timespec(tv_sec: Self.mark(s), tv_nsec: 0)
+        utimensat(m.fd, m.destinationName, [mark, mark], AT_SYMLINK_NOFOLLOW)
         var rs = stat()
         let placeholder: Identity? = fstatat(m.fd, m.destinationName, &rs, AT_SYMLINK_NOFOLLOW) == 0 ? m.parent.identity(rs) : nil
+        afterReserve?()
         /// Whether the placeholder is known to be gone.
         func discard() -> Bool {
             guard let placeholder else { return false }
