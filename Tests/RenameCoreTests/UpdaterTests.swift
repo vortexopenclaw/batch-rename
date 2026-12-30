@@ -291,6 +291,19 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(try posixMode(transaction.appendingPathComponent("release.zip")), 0o600)
         XCTAssertEqual(try Data(contentsOf: transaction.appendingPathComponent("release.zip")), archive)
     }
+    func testTranslocatedAppIsToldToMoveToApplications() throws {
+        let root = try root(), real = root.appendingPathComponent("real"), link = root.appendingPathComponent("link")
+        let moved = "Move Batch Rename to the Applications folder and reopen it, then check for updates again."
+        try FileManager.default.createDirectory(at: real.appendingPathComponent("AppTranslocation/ABC/d/Batch Rename.app"), withIntermediateDirectories: true)
+        // Real translocation paths resolve through a link (/var to /private/var), which must not win.
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        for base in [real, link] {
+            XCTAssertThrowsError(try UpdateTransactions.checkInstallLocation(base.appendingPathComponent("AppTranslocation/ABC/d/Batch Rename.app"))) { XCTAssertEqual($0.localizedDescription, moved) }
+        }
+        try FileManager.default.createDirectory(at: real.appendingPathComponent("Batch Rename.app"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try UpdateTransactions.checkInstallLocation(link.appendingPathComponent("Batch Rename.app"))) { XCTAssertTrue($0.localizedDescription.contains("symbolic links")) }
+        XCTAssertNoThrow(try UpdateTransactions.checkInstallLocation(real.appendingPathComponent("Batch Rename.app")))
+    }
     func testRestrictedArchiveAndMaliciousPaths() throws {
         let root = try root(), destination = root.appendingPathComponent("good")
         try UpdateArchive.extract(zip(), to: destination)

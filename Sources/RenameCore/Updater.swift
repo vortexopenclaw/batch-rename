@@ -159,9 +159,11 @@ public enum UpdateTransactions {
     public static let prefix = ".batch-rename-update-"
     /// Refuses translocated, linked, or unwritable installations before anything is downloaded.
     public static func checkInstallLocation(_ original: URL) throws {
+        // First, because translocated paths also fail the link check below.
+        guard !original.path.contains("/AppTranslocation/") else { throw RenameError("Move Batch Rename to the Applications folder and reopen it, then check for updates again.") }
         try UpdateInstaller.physical(original)
         let parent = original.deletingLastPathComponent()
-        guard original.pathExtension == "app", !original.path.contains("/AppTranslocation/"),
+        guard original.pathExtension == "app",
               access(parent.path, W_OK) == 0, access(original.path, W_OK) == 0 else { throw RenameError("Move the app to a writable installation folder before updating.") }
     }
     /// Creates a private transaction holding only the authenticated `release.zip`.
