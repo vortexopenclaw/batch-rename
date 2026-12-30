@@ -493,6 +493,8 @@ public struct Step: Codable {
     public var unresolved: Bool { !finished && (!done || undoing == true) }
     /// Nothing is left to undo or settle.
     var finished: Bool { undone || abandoned == true }
+    /// The journal it was read from has no identifier for it yet. Not stored.
+    var needsIdentifier = false
     enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, volume, undoing, abandoned }
 }
 extension Step {
@@ -506,7 +508,9 @@ extension Step {
         done = try c.decode(Bool.self, forKey: .done)
         undone = try c.decode(Bool.self, forKey: .undone)
         // Steps from older journals receive an identifier at the next compaction.
-        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        let stored = try c.decodeIfPresent(UUID.self, forKey: .id)
+        id = stored ?? UUID()
+        needsIdentifier = stored == nil
         date = try c.decodeIfPresent(Date.self, forKey: .date)
         reserved = try c.decodeIfPresent(Identity.self, forKey: .reserved)
         volume = try c.decodeIfPresent(String.self, forKey: .volume)
@@ -579,6 +583,8 @@ public final class Engine {
     private var lockFD: Int32 = -1
     private var logFD: Int32 = -1
     private var replayedLog = false
+    /// The files on disk need a new snapshot before another record can extend them.
+    private var snapshotDue = false
     private var launching = true
     private var generation = UUID()
     private var volumes: [Int32: String?] = [:]
@@ -642,12 +648,16 @@ public final class Engine {
             guard journal.version == 1 else { throw RenameError("Unsupported journal version.") }
             rebuildPositions()
             try replayLog()
-            adoptLegacyState()
-            // Compaction also assigns identifiers to steps from older journals and prunes history.
-            try compact(force: true)
+            // Identifiers for steps from older journals only become usable once they are saved.
+            let adopted = adoptLegacyState()
+            snapshotDue = adopted || replayedLog || journal.steps.contains(where: \.needsIdentifier)
+            let count = journal.steps.count
+            prune()
+            // A full disk must not stop the launch: what is on disk already says the same.
+            if snapshotDue || journal.steps.count != count { try? compact(force: true) }
             // An unresolved step stays in the journal and is looked at again before later work.
             try? reconcile()
-            try compact()
+            try? compact()
             launching = false
         } catch {
             if logFD >= 0 { close(logFD); logFD = -1 }
@@ -676,7 +686,8 @@ public final class Engine {
         // F_FULLFSYNC flushes the drive cache; fall back where unsupported.
         guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw RenameError("Undo journal sync failed.") }
         guard rename(tmp, journalURL.path) == 0 else { throw RenameError("Undo journal commit failed.") }
-        try syncJournalDirectory()
+        // Replaced, but perhaps not durably: the log can neither be removed nor extended.
+        do { try syncJournalDirectory() } catch { snapshotDue = true; throw error }
     }
     private func writeAll(_ fd: Int32, _ data: Data) throws {
         try data.withUnsafeBytes { bytes in
@@ -709,15 +720,16 @@ public final class Engine {
                 throw RenameError("The undo journal log is damaged. Preserve \(logURL.path) and inspect files before recovery.")
             }
         }
-        guard let first = records.first else { return }
-        guard case .begin(let logGeneration) = first else { throw RenameError("The undo journal log is damaged. Preserve \(logURL.path) and inspect files before recovery.") }
-        generation = logGeneration
-        if journal.merged == logGeneration { return } // Compacted before the log was unlinked.
+        // 0.1.4 could lose the header when its disk was full. Replay is idempotent without it.
+        if case .begin(let logGeneration)? = records.first {
+            generation = logGeneration
+            if journal.merged == logGeneration { return } // Compacted before the log was unlinked.
+        }
         // 0.1.3 rewrites snapshots without step ids or `merged`, so an already merged
         // log is recognized by step content as well.
         var byContent: [String: Int]?
         let contentKey = { (s: Step) in "\(s.batch)|\(s.source)|\(s.destination)|\(s.identity)" }
-        for record in records.dropFirst() {
+        for record in records {
             if case .intent(let step) = record, positions[step.id] == nil {
                 if byContent == nil { byContent = Dictionary(journal.steps.enumerated().map { (contentKey($0.element), $0.offset) }, uniquingKeysWith: { first, _ in first }) }
                 if let i = byContent?[contentKey(step)] { positions[step.id] = i; continue }
@@ -753,34 +765,39 @@ public final class Engine {
     }
     /// Older journals blocked the engine as a whole. Hand their state to the steps concerned,
     /// which then resolve one by one.
-    private func adoptLegacyState() {
+    private func adoptLegacyState() -> Bool {
+        let blocked = journal.recoveryRequired != nil
         journal.recoveryRequired = nil
-        guard journal.undoing else { return }
+        guard journal.undoing else { return blocked }
         journal.undoing = false
         // A reservation names the step. Otherwise it was the newest applied one, or a case hop
         // being rolled back; marking a step that was not being undone resolves to no change.
         let applied = journal.steps.indices.filter { journal.steps[$0].applied }
         let named = applied.filter { journal.steps[$0].reserved != nil }
         for i in named.isEmpty ? Array(applied.suffix(1)) + applied.filter(isStrandedHop) : named { journal.steps[i].undoing = true }
+        return true
     }
     /// Durably appends one record (fsync), then applies it in memory.
     private func record(_ record: LogRecord) throws {
+        if snapshotDue { try compact(force: true) }
         if logFD < 0 {
             let fd = open(logURL.path, O_CREAT | O_EXCL | O_WRONLY | O_APPEND | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw RenameError("Cannot create undo journal log: \(errnoText(errno))") }
+            do { try append(.begin(generation), to: fd); try syncJournalDirectory() }
+            catch { close(fd); unlink(logURL.path); throw error } // Never leave a log without its header.
             logFD = fd
-            try append(.begin(generation))
-            try syncJournalDirectory()
         }
-        try append(record)
+        try append(record, to: logFD)
         apply(record)
     }
-    private func append(_ record: LogRecord) throws {
+    private func append(_ record: LogRecord, to fd: Int32) throws {
         var data = try JSONEncoder().encode(record)
         data.append(0x0A)
-        let start = lseek(logFD, 0, SEEK_END)
-        do { try writeAll(logFD, data) } catch { ftruncate(logFD, start); throw error }
-        guard fsync(logFD) == 0 else { throw RenameError("Undo journal sync failed.") }
+        let start = lseek(fd, 0, SEEK_END)
+        do {
+            try writeAll(fd, data)
+            guard fsync(fd) == 0 else { throw RenameError("Undo journal sync failed.") }
+        } catch { ftruncate(fd, start); throw error }
     }
     /// Writes the full snapshot atomically, then removes the log. Replay is idempotent,
     /// and the snapshot names the merged log generation, so a crash in between is harmless.
@@ -792,11 +809,15 @@ public final class Engine {
         try save()
         if logFD >= 0 { close(logFD); logFD = -1 }
         if hasLog {
-            guard unlink(logURL.path) == 0 || errno == ENOENT else { throw RenameError("Cannot remove undo journal log: \(errnoText(errno))") }
-            try syncJournalDirectory()
+            guard unlink(logURL.path) == 0 || errno == ENOENT else {
+                replayedLog = true; snapshotDue = true
+                throw RenameError("Cannot remove undo journal log: \(errnoText(errno))")
+            }
         }
-        replayedLog = false
+        replayedLog = false; snapshotDue = false
+        for i in journal.steps.indices { journal.steps[i].needsIdentifier = false }
         generation = UUID()
+        if hasLog { try? syncJournalDirectory() } // A merged log that reappears is ignored.
     }
     /// Drops finished batches and keeps the newest `maxBatches`. Callers take a step that
     /// disappears during a session as undone, so abandoned ones only go at launch.
