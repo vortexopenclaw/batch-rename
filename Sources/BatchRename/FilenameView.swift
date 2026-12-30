@@ -300,9 +300,12 @@ struct PreviewTable: NSViewRepresentable {
         /// Edits the New Name cell in place. Return commits, Escape cancels.
         func beginEditing(row index: Int, in table: NSTableView) {
             editableTable = table
+            guard !model.controlsLocked, model.visibleRows.indices.contains(index), !model.visibleRows[index].done else { return }
+            // Moving to another row saves an open edit, which can change names and row order.
+            let id = model.visibleRows[index].id
+            endEditing(commit: true)
             let rows = model.visibleRows
-            guard !model.controlsLocked, index >= 0, index < rows.count, !rows[index].done else { return }
-            endEditing(commit: false)
+            guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
             let field = NSTextField(frame: table.frameOfCell(atColumn: 1, row: index))
             field.font = .systemFont(ofSize: 13)
             field.stringValue = rows[index].proposed

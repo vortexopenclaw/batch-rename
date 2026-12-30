@@ -257,5 +257,33 @@ final class AppFixTests: ScratchTestCase {
             XCTAssertEqual(pending, 0); XCTAssertTrue(try XCTUnwrap(m!.rows.first).done); XCTAssertEqual(m!.pendingCount, 0)
         }
     }
+
+    // MARK: 6. Edit New Name commits an open editor
+
+    @MainActor private func table(_ model: Model) -> (NSWindow, PreviewNativeTable, PreviewTable.Coordinator) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 400), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        let coordinator = PreviewTable.Coordinator(model), scroll = PreviewTable.makeScroll(coordinator: coordinator)
+        scroll.frame = NSRect(x: 0, y: 0, width: 660, height: 300)
+        window.contentView!.addSubview(scroll)
+        let table = scroll.documentView as! PreviewNativeTable
+        PreviewTable.sync(table, coordinator: coordinator, model: model); scroll.layoutSubtreeIfNeeded()
+        return (window, table, coordinator)
+    }
+    @MainActor private func type(_ text: String, _ coordinator: PreviewTable.Coordinator) throws {
+        let editor = try XCTUnwrap(coordinator.editor?.currentEditor() as? NSTextView)
+        editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+    }
+    @MainActor func testEditNewNameCommitsTheOpenEditor() async throws {
+        let m = try await model([try file(front), try file(rear)], companions: true)
+        let (window, table, c) = table(m); defer { window.close() }
+        c.beginEditing(row: 0, in: table); try type("2026_1024_222430_004409F nightX.MP4", c)
+        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        c.editNewName()
+        XCTAssertEqual(Array(m.overrides.values), ["2026_1024_222430_004409F nightX.MP4"])
+        XCTAssertEqual(c.editor?.stringValue, "2026_1024_222430_004409R nightX.MP4", "The next editor opens on the selected row's current name")
+        XCTAssertTrue(m.inlineEditing)
+        c.endEditing(commit: false); try await waitForIdle(m)
+    }
 }
 #endif
