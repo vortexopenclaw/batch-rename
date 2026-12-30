@@ -285,5 +285,27 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertTrue(m.inlineEditing)
         c.endEditing(commit: false); try await waitForIdle(m)
     }
+
+    // MARK: 7. An open editor follows its row
+
+    @MainActor func testOpenEditorFollowsItsRow() async throws {
+        let m = try await model([try file("a.lrv"), try file("b.txt"), try file("c.txt")])
+        let (window, table, c) = table(m); defer { window.close() }
+        c.beginEditing(row: 1, in: table); try type("typed.txt", c)
+        func check(_ index: Int, line: UInt = #line) {
+            PreviewTable.sync(table, coordinator: c, model: m)
+            XCTAssertEqual(m.visibleRows[index].original, "b.txt", line: line)
+            XCTAssertEqual(c.editor?.frame, table.frameOfCell(atColumn: 1, row: index), line: line)
+            XCTAssertEqual(c.editor?.stringValue, "typed.txt", line: line)
+        }
+        m.setType("lrv", enabled: false); check(0)
+        m.showAllTypes(); check(1)
+        m.operation.action = .number; m.listOrder = .nameReversed; XCTAssertEqual(m.visibleRows.first?.original, "c.txt"); check(1)
+        m.setType("txt", enabled: true); m.setType("lrv", enabled: false); m.listOrder = .name; check(0)
+        m.listOrder = .nameReversed; check(1)
+        try await waitForIdle(m)
+        c.endEditing(commit: true); try await waitForIdle(m)
+        XCTAssertEqual(try row(m, "b.txt").proposed, "typed.txt")
+    }
 }
 #endif
