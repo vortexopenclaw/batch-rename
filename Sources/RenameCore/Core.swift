@@ -189,6 +189,9 @@ public struct Identity: Codable, Equatable, Sendable {
     public var folder: Bool { kind == UInt16(S_IFDIR) }
     public var link: Bool { kind == UInt16(S_IFLNK) }
     init(_ s: stat) { device = s.st_dev; inode = s.st_ino; birth = Int64(s.st_birthtimespec.tv_sec); nanos = Int64(s.st_birthtimespec.tv_nsec); kind = s.st_mode & UInt16(S_IFMT); size = kind == UInt16(S_IFREG) ? s.st_size : 0; modified = kind == UInt16(S_IFREG) ? Int64(s.st_mtimespec.tv_sec) : 0; modifiedNanos = kind == UInt16(S_IFREG) ? Int64(s.st_mtimespec.tv_nsec) : 0 }
+    /// The same entry seen under another device number, which changes when a disk is reinserted.
+    func onDevice(_ device: Int32) -> Identity { Identity(self, device: device) }
+    private init(_ i: Identity, device: Int32) { self.device = device; inode = i.inode; birth = i.birth; nanos = i.nanos; kind = i.kind; size = i.size; modified = i.modified; modifiedNanos = i.modifiedNanos }
     public static func read(_ path: String) throws -> Identity {
         var s = stat()
         guard lstat(path, &s) == 0 else { throw RenameError("Cannot inspect \(path): \(errnoText(errno))") }
@@ -457,13 +460,15 @@ public struct Step: Codable {
     public var date: Date? = nil
     /// Placeholder reserved at the target of an in-flight move on volumes without exclusive rename.
     public var reserved: Identity? = nil
+    /// UUID of the volume, which outlives `identity.device`. Absent before 0.1.5 or when the volume has none.
+    public var volume: String? = nil
     /// An undo of this step was started and its result is not confirmed yet.
     public var undoing: Bool? = nil
     /// The rename is confirmed and still in effect.
     public var applied: Bool { done && !undone && undoing != true }
     /// An interrupted rename or undo whose result could not be confirmed yet.
     public var unresolved: Bool { !undone && (!done || undoing == true) }
-    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, undoing }
+    enum CodingKeys: String, CodingKey { case source, destination, identity, parent, batch, done, undone, id, date, reserved, volume, undoing }
 }
 extension Step {
     public init(from decoder: Decoder) throws {
@@ -479,6 +484,7 @@ extension Step {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         date = try c.decodeIfPresent(Date.self, forKey: .date)
         reserved = try c.decodeIfPresent(Identity.self, forKey: .reserved)
+        volume = try c.decodeIfPresent(String.self, forKey: .volume)
         undoing = try c.decodeIfPresent(Bool.self, forKey: .undoing)
     }
 }
@@ -534,14 +540,16 @@ public final class Engine {
     private var logFD: Int32 = -1
     private var replayedLog = false
     private var generation = UUID()
+    private var volumes: [Int32: String?] = [:]
     // Internal deterministic test seam, after the final identity check
     // (after the reservation on volumes without exclusive rename).
     var beforeRename: (() throws -> Void)?
     // Test seam between the rename and its verification.
     var afterRename: (() -> Void)?
     public var steps: [Step] { journal.steps }
+    /// Paths of renames in effect. Identities carry the device number their volume has now.
     public var completedPaths: [String: Identity] {
-        var paths: [String: Identity] = [:]
+        var paths: [String: (identity: Identity, volume: String?)] = [:]
         for step in journal.steps where step.applied {
             if step.identity.folder {
                 let prefix = step.source + "/"
@@ -549,9 +557,18 @@ public final class Engine {
                 for (path, id) in moved { paths[path] = nil; paths[step.destination + path.dropFirst(step.source.count)] = id }
             }
             paths[step.source] = nil
-            paths[step.destination] = step.identity
+            paths[step.destination] = (step.identity, step.volume)
         }
-        return paths
+        // One lookup per volume: any folder of a completed path that is on it tells its device.
+        var devices: [String: Int32] = [:], volumes: [Int32: String] = [:], looked = Set<String>()
+        for (path, item) in paths {
+            guard let volume = item.volume, devices[volume] == nil else { continue }
+            let folder = (path as NSString).deletingLastPathComponent
+            guard looked.insert(folder).inserted, let device = try? Identity.read(folder).device else { continue }
+            if volumes[device] == nil { volumes[device] = Self.volumeUUID(folder) ?? "" }
+            devices[volumes[device]!] = device
+        }
+        return paths.mapValues { item in item.volume.flatMap { devices[$0] }.map { item.identity.onDevice($0) } ?? item.identity }
     }
     public var canUndo: Bool { journal.steps.contains(where: \.applied) }
     /// Newest first.
@@ -753,30 +770,51 @@ public final class Engine {
 
     // MARK: Recovery
 
+    private static func volumeUUID(_ folder: String) -> String? {
+        (try? URL(fileURLWithPath: folder, isDirectory: true).resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+    }
+    /// Read once per device and public call, not per file.
+    private func volumeUUID(_ folder: String, device: Int32) -> String? {
+        if let known = volumes[device] { return known }
+        let uuid = Self.volumeUUID(folder)
+        volumes[device] = .some(uuid)
+        return uuid
+    }
+    /// A step's open folder, and the device number its volume has now.
+    private struct Parent {
+        let fd: Int32, device: Int32, step: Step
+        /// Identity in terms of the device number journaled with the step.
+        func identity(_ s: stat) -> Identity { Identity(s).onDevice(s.st_dev == device ? step.identity.device : -1) }
+    }
     /// What a journaled name holds right now.
     private enum Found { case item(Identity), other(Identity), absent, unknown }
-    private func look(_ path: String, in fd: Int32, for step: Step) -> Found {
+    private func look(_ path: String, in parent: Parent) -> Found {
         var s = stat()
-        guard fstatat(fd, (path as NSString).lastPathComponent, &s, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? .absent : .unknown }
+        guard fstatat(parent.fd, (path as NSString).lastPathComponent, &s, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT ? .absent : .unknown }
         // Location identity only: a content edit does not change which entry it is.
-        let id = Identity(s)
-        return id.sameLocation(step.identity) ? .item(id) : .other(id)
+        let id = parent.identity(s)
+        return id.sameLocation(parent.step.identity) ? .item(id) : .other(id)
     }
     /// Opens the folder a step worked in. Fails when its disk or folder is unavailable or was replaced.
-    private func openParent(_ step: Step) throws -> Int32 {
+    private func openParent(_ step: Step) throws -> Parent {
         let path = (step.source as NSString).deletingLastPathComponent
         let fd: Int32
         do { fd = try directoryFD(path) } catch { throw MoveFailure(error.localizedDescription) }
         var s = stat()
-        guard fstat(fd, &s) == 0, Identity(s) == step.parent else {
-            close(fd)
-            throw MoveFailure("The folder was replaced or its disk is not connected: \(path)")
+        if fstat(fd, &s) == 0 {
+            // Another disk can reuse a device number, and the same disk can return with a new one.
+            let sameVolume: Bool
+            if let stored = step.volume, let current = volumeUUID(path, device: s.st_dev) { sameVolume = stored == current }
+            else { sameVolume = s.st_dev == step.parent.device }
+            if sameVolume, Identity(s).onDevice(step.parent.device) == step.parent { return Parent(fd: fd, device: s.st_dev, step: step) }
         }
-        return fd
+        close(fd)
+        throw MoveFailure("The folder was replaced or its disk is not connected: \(path)")
     }
     /// Settles interrupted steps one at a time. A step whose folder is unavailable, or whose
     /// item is at neither name, is left as it is without affecting any other work.
     private func reconcile() throws {
+        volumes = [:]
         for i in journal.steps.indices where journal.steps[i].unresolved { try resolve(i) }
         // A first case-change hop without its completed follow-up returns to the original name.
         // A failure keeps the hop in history so the next attempt or Undo can retry it.
@@ -784,13 +822,13 @@ public final class Engine {
     }
     private func resolve(_ i: Int) throws {
         let s = journal.steps[i]
-        guard let fd = try? openParent(s) else { return }
-        defer { close(fd) }
-        let source = look(s.source, in: fd, for: s), destination = look(s.destination, in: fd, for: s)
+        guard let parent = try? openParent(s) else { return }
+        defer { close(parent.fd) }
+        let source = look(s.source, in: parent), destination = look(s.destination, in: parent)
         /// Only the exact empty placeholder this engine created is ever removed.
         func clear(_ found: Found, _ path: String) -> Bool {
             guard case .other(let id) = found, let placeholder = s.reserved, Self.isPlaceholder(id, placeholder) else { return true }
-            return (try? removePlaceholder(path, placeholder, in: fd)) != nil
+            return (try? removePlaceholder(path, placeholder, in: parent)) != nil
         }
         switch (source, destination) {
         case (.unknown, _), (_, .unknown): return
@@ -819,21 +857,21 @@ public final class Engine {
             && found.birth == placeholder.birth && found.nanos == placeholder.nanos
             && found.modified == placeholder.modified && found.modifiedNanos == placeholder.modifiedNanos
     }
-    private func removePlaceholder(_ path: String, _ placeholder: Identity, in fd: Int32) throws {
+    private func removePlaceholder(_ path: String, _ placeholder: Identity, in parent: Parent) throws {
         let name = (path as NSString).lastPathComponent
         var s = stat()
         // rmdir refuses a folder that is no longer empty.
-        guard fstatat(fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, Self.isPlaceholder(Identity(s), placeholder),
-              unlinkat(fd, name, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else {
+        guard fstatat(parent.fd, name, &s, AT_SYMLINK_NOFOLLOW) == 0, Self.isPlaceholder(parent.identity(s), placeholder),
+              unlinkat(parent.fd, name, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else {
             throw MoveFailure("Cannot remove reserved placeholder \(path): \(errnoText(errno))")
         }
-        guard fsync(fd) == 0 else { throw MoveFailure("Directory sync failed: \(path)") }
+        guard fsync(parent.fd) == 0 else { throw MoveFailure("Directory sync failed: \(path)") }
     }
 
     // MARK: Moves
 
     /// A checked move holding its parent folder open.
-    private struct Move { let fd: Int32; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool }
+    private struct Move { let parent: Parent; var fd: Int32 { parent.fd }; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool }
     /// Errors after which a rename may still have reached the disk.
     private static let uncertainErrors: Set<Int32> = [EIO, ENXIO, ENODEV, EINTR, ETIMEDOUT, ESTALE, EBADF, ENOTCONN, ECONNRESET, EPIPE]
 
@@ -843,13 +881,13 @@ public final class Engine {
     /// Validates a move without changing anything. The caller closes `fd`.
     private func prepare(_ s: Step, undo: Bool) throws -> Move {
         let source = undo ? s.destination : s.source, destination = undo ? s.source : s.destination
-        let fd = try openParent(s)
+        let parent = try openParent(s)
         do {
-            let move = Move(fd: fd, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
+            let move = Move(parent: parent, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
                             exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent))
             try checkSource(move, s, undo: undo)
             return move
-        } catch { close(fd); throw error }
+        } catch { close(parent.fd); throw error }
     }
     private func exclusiveRename(in folder: String) throws -> Bool {
         do { return try URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming == true }
@@ -858,7 +896,7 @@ public final class Engine {
     private func checkSource(_ m: Move, _ s: Step, undo: Bool) throws {
         var current = stat()
         guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw MoveFailure("Cannot find \(m.source): \(errnoText(errno))") }
-        let id = Identity(current)
+        let id = m.parent.identity(current)
         guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id == s.identity else { throw MoveFailure("The file changed: \(m.source)") }
     }
     /// Returns the identity seen at the new name, which can have newer content.
@@ -873,24 +911,19 @@ public final class Engine {
         afterRename?()
         // From here the item has moved. A check that cannot run proves nothing, and an observed
         // substitute must not be raced back. Both leave the step for `reconcile` to settle.
-        var moved = stat(), parent = stat()
+        var moved = stat()
         guard fstatat(m.fd, m.destinationName, &moved, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw MoveFailure("Could not confirm the rename because the disk or folder stopped responding (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true)
         }
-        guard Identity(moved).sameLocation(s.identity) else {
+        guard m.parent.identity(moved).sameLocation(s.identity) else {
             throw MoveFailure("Another item took this file's place during the rename. Files were left in place: \(m.source) → \(m.destination)", uncertain: true)
         }
-        guard let pathFD = try? directoryFD((m.source as NSString).deletingLastPathComponent) else {
-            throw MoveFailure("Could not confirm the rename because its folder is no longer available. It will be checked again later: \(m.source)", uncertain: true)
-        }
-        defer { close(pathFD) }
-        guard fstat(pathFD, &parent) == 0, Identity(parent) == s.parent else {
-            throw MoveFailure("The folder was replaced during the rename. Files were left in place: \(m.source) → \(m.destination)", uncertain: true)
-        }
+        do { close(try openParent(s).fd) }
+        catch { throw MoveFailure("Could not confirm the rename. Files were left in place and will be checked again later. \(error.localizedDescription)", uncertain: true) }
         // Post-checks detect observed races only; hostile concurrent namespace changes
         // after a check cannot be excluded, and a batch is not atomic.
         guard fsync(m.fd) == 0 else { throw MoveFailure("Could not save the rename to disk (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true) }
-        return Identity(moved)
+        return m.parent.identity(moved)
     }
     private func callBeforeRename() throws {
         do { try beforeRename?() } catch { throw MoveFailure(error.localizedDescription) }
@@ -910,7 +943,7 @@ public final class Engine {
             close(created)
         }
         var rs = stat()
-        let placeholder: Identity? = fstatat(m.fd, m.destinationName, &rs, AT_SYMLINK_NOFOLLOW) == 0 ? Identity(rs) : nil
+        let placeholder: Identity? = fstatat(m.fd, m.destinationName, &rs, AT_SYMLINK_NOFOLLOW) == 0 ? m.parent.identity(rs) : nil
         /// Whether the placeholder is known to be gone.
         func discard() -> Bool {
             guard let placeholder else { return false }
@@ -918,10 +951,10 @@ public final class Engine {
             guard fstatat(m.fd, m.destinationName, &cs, AT_SYMLINK_NOFOLLOW) == 0 else {
                 // A forced unmount also reports ENOENT, which proves nothing.
                 guard errno == ENOENT, let again = try? openParent(s) else { return false }
-                close(again)
+                close(again.fd)
                 return true
             }
-            guard Identity(cs) == placeholder else { return true }
+            guard m.parent.identity(cs) == placeholder else { return true }
             guard unlinkat(m.fd, m.destinationName, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else { return false }
             fsync(m.fd)
             return true
@@ -932,7 +965,7 @@ public final class Engine {
             try callBeforeRename()
             var cp = stat()
             try checkSource(m, s, undo: undo)
-            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, Identity(cp) == placeholder else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
+            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp) == placeholder else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
             guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
         } catch {
             // Keep the reservation journaled until its placeholder is known to be gone.
@@ -942,9 +975,10 @@ public final class Engine {
     }
     @discardableResult
     private func execute(_ source: String, _ destination: String, _ identity: Identity, _ parent: Identity, _ batch: UUID, _ date: Date) throws -> (id: UUID, identity: Identity) {
-        let step = Step(source: source, destination: destination, identity: identity, parent: parent, batch: batch, date: date)
+        var step = Step(source: source, destination: destination, identity: identity, parent: parent, batch: batch, date: date)
         let move = try prepare(step, undo: false)
         defer { close(move.fd) }
+        step.volume = volumeUUID((source as NSString).deletingLastPathComponent, device: move.parent.device)
         try record(.intent(step))
         let observed: Identity
         do { observed = try perform(move, step, undo: false) }
