@@ -489,7 +489,8 @@ struct Journal: Codable { var version = 1; var steps: [Step] = []; var undoing =
 enum LogRecord: Codable {
     case begin(UUID)
     case intent(Step)
-    case done(UUID)
+    /// The identity is present when the file changed while it was being renamed.
+    case done(UUID, Identity? = nil)
     case undone(UUID)
     /// Before 0.1.5: some step is being undone, without naming it.
     case undoing(Bool)
@@ -669,8 +670,11 @@ public final class Engine {
         case .begin: break
         case .intent(let step):
             if positions[step.id] == nil { positions[step.id] = journal.steps.count; journal.steps.append(step) }
-        case .done(let id):
-            if let i = positions[id] { journal.steps[i].done = true; journal.steps[i].reserved = nil }
+        case .done(let id, let observed):
+            if let i = positions[id] {
+                journal.steps[i].done = true; journal.steps[i].reserved = nil
+                if let observed { journal.steps[i].identity = observed }
+            }
         case .undone(let id):
             if let i = positions[id] { journal.steps[i].undone = true; journal.steps[i].undoing = nil; journal.steps[i].reserved = nil }
             journal.undoing = false
@@ -794,7 +798,7 @@ public final class Engine {
         case (.item, _):
             if s.done || clear(destination, s.destination) { try record(.undone(s.id)) }
         case (_, .item):
-            if !s.done { try record(.done(s.id)) }
+            if !s.done { try record(.done(s.id)) } // Undo still refuses content edited after the interruption.
             else if clear(source, s.source) { try record(.undoingStep(s.id, false)) }
         default: return // Moved or deleted by someone else: never guess.
         }
@@ -833,6 +837,9 @@ public final class Engine {
     /// Errors after which a rename may still have reached the disk.
     private static let uncertainErrors: Set<Int32> = [EIO, ENXIO, ENODEV, EINTR, ETIMEDOUT, ESTALE, EBADF, ENOTCONN, ECONNRESET, EPIPE]
 
+    /// Between the two hops of a case change the file must reach a visible name even while it is
+    /// being written. Everywhere else a content change since the preview or rename stops the move.
+    private static func ignoresContent(_ s: Step, undo: Bool) -> Bool { isTemporary(undo ? s.destination : s.source) }
     /// Validates a move without changing anything. The caller closes `fd`.
     private func prepare(_ s: Step, undo: Bool) throws -> Move {
         let source = undo ? s.destination : s.source, destination = undo ? s.source : s.destination
@@ -840,7 +847,7 @@ public final class Engine {
         do {
             let move = Move(fd: fd, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
                             exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent))
-            try checkSource(move, s)
+            try checkSource(move, s, undo: undo)
             return move
         } catch { close(fd); throw error }
     }
@@ -848,19 +855,21 @@ public final class Engine {
         do { return try URL(fileURLWithPath: folder).resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming == true }
         catch { throw MoveFailure(error.localizedDescription) }
     }
-    private func checkSource(_ m: Move, _ s: Step) throws {
+    private func checkSource(_ m: Move, _ s: Step, undo: Bool) throws {
         var current = stat()
         guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0 else { throw MoveFailure("Cannot find \(m.source): \(errnoText(errno))") }
-        guard Identity(current) == s.identity else { throw MoveFailure("The file changed: \(m.source)") }
+        let id = Identity(current)
+        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id == s.identity else { throw MoveFailure("The file changed: \(m.source)") }
     }
-    private func perform(_ m: Move, _ s: Step) throws {
+    /// Returns the identity seen at the new name, which can have newer content.
+    private func perform(_ m: Move, _ s: Step, undo: Bool) throws -> Identity {
         if m.exclusive {
             // Darwin has no inode-conditional rename. RENAME_EXCL protects the destination,
             // not source identity. Keep this gap small, then detect substitution below.
-            try checkSource(m, s)
+            try checkSource(m, s, undo: undo)
             try callBeforeRename()
             guard renameatx_np(m.fd, m.sourceName, m.fd, m.destinationName, UInt32(RENAME_EXCL)) == 0 else { throw renameFailure(m) }
-        } else { try reserveAndRename(m, s) }
+        } else { try reserveAndRename(m, s, undo: undo) }
         afterRename?()
         // From here the item has moved. A check that cannot run proves nothing, and an observed
         // substitute must not be raced back. Both leave the step for `reconcile` to settle.
@@ -868,7 +877,7 @@ public final class Engine {
         guard fstatat(m.fd, m.destinationName, &moved, AT_SYMLINK_NOFOLLOW) == 0 else {
             throw MoveFailure("Could not confirm the rename because the disk or folder stopped responding (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true)
         }
-        guard Identity(moved) == s.identity else {
+        guard Identity(moved).sameLocation(s.identity) else {
             throw MoveFailure("Another item took this file's place during the rename. Files were left in place: \(m.source) → \(m.destination)", uncertain: true)
         }
         guard let pathFD = try? directoryFD((m.source as NSString).deletingLastPathComponent) else {
@@ -881,6 +890,7 @@ public final class Engine {
         // Post-checks detect observed races only; hostile concurrent namespace changes
         // after a check cannot be excluded, and a batch is not atomic.
         guard fsync(m.fd) == 0 else { throw MoveFailure("Could not save the rename to disk (\(errnoText(errno))). It will be checked again later: \(m.source)", uncertain: true) }
+        return Identity(moved)
     }
     private func callBeforeRename() throws {
         do { try beforeRename?() } catch { throw MoveFailure(error.localizedDescription) }
@@ -891,7 +901,7 @@ public final class Engine {
     }
     /// FAT-family fallback: plain rename() overwrites, so first create the destination
     /// exclusively, journal it, re-check both ends, then rename over that placeholder.
-    private func reserveAndRename(_ m: Move, _ s: Step) throws {
+    private func reserveAndRename(_ m: Move, _ s: Step, undo: Bool) throws {
         if s.identity.folder {
             guard mkdirat(m.fd, m.destinationName, 0o700) == 0 else { throw renameFailure(m) }
         } else {
@@ -921,7 +931,7 @@ public final class Engine {
             try record(.reserved(s.id, placeholder))
             try callBeforeRename()
             var cp = stat()
-            try checkSource(m, s)
+            try checkSource(m, s, undo: undo)
             guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, Identity(cp) == placeholder else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
             guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
         } catch {
@@ -931,18 +941,19 @@ public final class Engine {
         }
     }
     @discardableResult
-    private func execute(_ source: String, _ destination: String, _ item: Entry, _ batch: UUID, _ date: Date) throws -> UUID {
-        let step = Step(source: source, destination: destination, identity: item.identity, parent: item.parent, batch: batch, date: date)
+    private func execute(_ source: String, _ destination: String, _ identity: Identity, _ parent: Identity, _ batch: UUID, _ date: Date) throws -> (id: UUID, identity: Identity) {
+        let step = Step(source: source, destination: destination, identity: identity, parent: parent, batch: batch, date: date)
         let move = try prepare(step, undo: false)
         defer { close(move.fd) }
         try record(.intent(step))
-        do { try perform(move, step) }
+        let observed: Identity
+        do { observed = try perform(move, step, undo: false) }
         catch {
             if (error as? MoveFailure)?.uncertain != true { try record(.undone(step.id)) }
             throw error
         }
-        try record(.done(step.id))
-        return step.id
+        try record(.done(step.id, observed == identity ? nil : observed))
+        return (step.id, observed)
     }
     private func undoStep(_ i: Int) throws {
         let step = journal.steps[i]
@@ -950,7 +961,7 @@ public final class Engine {
         let move = try prepare(step, undo: true)
         defer { close(move.fd) }
         try record(.undoingStep(step.id, true))
-        do { try perform(move, step) }
+        do { _ = try perform(move, step, undo: true) }
         catch {
             if (error as? MoveFailure)?.uncertain != true { try record(.undoingStep(step.id, false)) }
             throw error
@@ -996,14 +1007,14 @@ public final class Engine {
             if filesystemNameKey(sourceName) == filesystemNameKey(destinationName),
                let id = try? Identity.read(item.destination), id == item.entry.identity {
                 let temporary = (item.entry.path as NSString).deletingLastPathComponent + "/" + Self.temporaryPrefix + UUID().uuidString
-                let hop = try execute(item.entry.path, temporary, item.entry, batch, date)
-                do { try execute(temporary, item.destination, item.entry, batch, date) }
+                let hop = try execute(item.entry.path, temporary, item.entry.identity, item.entry.parent, batch, date)
+                do { try execute(temporary, item.destination, hop.identity, item.entry.parent, batch, date) }
                 catch {
                     // Never strand the item under the temporary name.
-                    if let i = positions[hop], isStrandedHop(i) { try? undoStep(i) }
+                    if let i = positions[hop.id], isStrandedHop(i) { try? undoStep(i) }
                     throw error
                 }
-            } else { try execute(item.entry.path, item.destination, item.entry, batch, date) }
+            } else { try execute(item.entry.path, item.destination, item.entry.identity, item.entry.parent, batch, date) }
             renamed += 1
             progress?(renamed, plan.count)
         }
