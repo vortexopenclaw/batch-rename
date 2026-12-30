@@ -340,6 +340,7 @@ struct PathMap {
         rows = []; selection = []; excluded = []; inventory.roots = []
         overrides = [:]; editOrder = [:]; keepAutomatic = []; disabledTypes = []; scanIssues = []; scanNotes = []
         manualRank = [:]; usedNumbers = [:]
+        if listOrder == .manual { listOrder = .created } // A dragged order belongs to the cleared rows.
         plan = []; proposalCount = 0
         generation += 1; validatedGeneration = generation
         notes = []; outcome = ModelText.clearedList

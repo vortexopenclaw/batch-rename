@@ -82,6 +82,16 @@ final class NumberingTests: ScratchTestCase {
         XCTAssertFalse(m.moveRows([m.visibleRows[0].id], before: 2), "Completed rows do not move")
     }
 
+    @MainActor func testClearListReturnsToDateOrderAfterDragging() async throws {
+        let m = try await model(try shots([("a.png", 1), ("b.png", 2)]), op("N"))
+        XCTAssertTrue(m.moveRows([m.visibleRows[1].id], before: 0)); try await waitForIdle(m)
+        m.clear()
+        XCTAssertEqual(m.listOrder, .created)
+        XCTAssertEqual(m.message, ModelText.clearedList)
+        m.add(try shots([("z.png", 5), ("y.png", 6)]).reversed()); try await waitForIdle(m)
+        XCTAssertEqual(mapping(m), ["z.png>N 1.png", "y.png>N 2.png"])
+    }
+
     @MainActor func testTableOffersOnlyPendingRowsForDraggingWhileNumbering() async throws {
         let m = try await model(try shots([("a.png", 1), ("b.png", 2)]), op("N"))
         let c = PreviewTable.Coordinator(m), scroll = PreviewTable.makeScroll(coordinator: c)
