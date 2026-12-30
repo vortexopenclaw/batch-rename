@@ -1,7 +1,6 @@
 import Foundation
 import AppKit
 import Darwin
-import CryptoKit
 import RenameCore
 
 /// Persisted helper input. Field names and types are shared with installed 0.1.x helpers and
@@ -23,11 +22,11 @@ struct InstallPlan: Codable {
         checkedAtStartup = true
         check(automatic: true)
     }
-    private func waitForIdle() async throws {
+    /// Engine health is deliberately not required: an update may be the fix for an engine that cannot start.
+    func waitForIdle() async throws {
         while AppDelegate.model?.busy == true {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        guard AppDelegate.model?.startupHealthy == true else { throw RenameError("Updates require a healthy rename engine. Resolve the startup error first.") }
     }
     func check(automatic: Bool = false) {
         guard !busy else { return }
@@ -65,6 +64,7 @@ struct InstallPlan: Codable {
                     guard let parentLaunch = NSRunningApplication.current.launchDate else { throw RenameError("Cannot establish parent identity; original retained.") }
                     try Self.requireOnlyInstance(original, allowed: [getpid()])
                     let plan = InstallPlan(original: original, transaction: transaction, manifest: manifest, parent: getpid(), token: UUID().uuidString, parentLaunch: parentLaunch)
+                    try UpdateHealth.recordEngineBeforeUpdate(healthy: model.startupHealthy, at: transaction)
                     let planURL = transaction.appendingPathComponent("plan.json")
                     try JSONEncoder().encode(plan).write(to: planURL, options: .withoutOverwriting)
                     process.executableURL = Bundle.main.executableURL; process.arguments = ["--update-install", planURL.path]
@@ -74,13 +74,11 @@ struct InstallPlan: Codable {
                     UpdateTransactions.discard(transaction)
                     throw error
                 }
-                for _ in 0..<100 {
-                    if FileManager.default.fileExists(atPath: transaction.appendingPathComponent("ready").path) { break }
-                    guard process.isRunning else { throw RenameError("Update helper could not validate this app. Original retained.") }
-                    try await Task.sleep(nanoseconds: 100_000_000)
-                }
-                guard FileManager.default.fileExists(atPath: transaction.appendingPathComponent("ready").path) else {
-                    process.terminate(); throw RenameError("Update helper did not become ready. Original retained.")
+                do { try await UpdateHandoff.waitUntilReady(transaction) { process.isRunning } }
+                catch {
+                    // Nothing was replaced: the helper only does that after this app has quit.
+                    if await Self.stop(process), !UpdateTransactions.hasBackup(transaction) { UpdateTransactions.discard(transaction) }
+                    throw error
                 }
                 NSApplication.shared.terminate(nil)
             } catch {
@@ -90,6 +88,15 @@ struct InstallPlan: Codable {
                 let alert = NSAlert(); alert.messageText = "Update not installed"; alert.informativeText = error.localizedDescription; alert.runModal()
             }
         }
+    }
+    /// True once the helper has exited.
+    private static func stop(_ process: Process) async -> Bool {
+        if process.isRunning { process.terminate() }
+        for attempt in 0..<50 where process.isRunning {
+            if attempt == 25 { kill(process.processIdentifier, SIGKILL) }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return !process.isRunning
     }
     // Invalid fixture configuration must never fall back to the user's undo history.
     nonisolated static func loadFixtureJournal(bundle: Bundle = .main) throws -> URL? {
@@ -136,37 +143,22 @@ struct InstallPlan: Codable {
             try JSONSerialization.data(withJSONObject: report, options: .sortedKeys).write(to: target, options: .atomic)
         } catch { fputs("Fixture report failed (\(phase)): \(error)\n", stderr) }
     }
+    /// LaunchServices omits direct executable launches, so the kernel's process list is checked too.
     nonisolated static func requireOnlyInstance(_ original: URL, allowed: Set<pid_t>) throws {
-        // LaunchServices omits direct executable launches. Inspect same-user processes too,
-        // and fail closed when process visibility is incomplete.
-        let bytes = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), nil, 0)
-        guard bytes > 0 else { throw RenameError("Cannot inspect running app instances. Original retained.") }
-        var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.size + 128)
-        let capacity = pids.count * MemoryLayout<pid_t>.size
-        let used = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0.baseAddress, Int32(capacity)) }
-        guard used > 0, used < capacity else { throw RenameError("Running process list is uncertain. Original retained.") }
-        let executable = original.appendingPathComponent("Contents/MacOS/BatchRename").path
-        for pid in pids.prefix(Int(used) / MemoryLayout<pid_t>.size) where pid > 0 && !allowed.contains(pid) {
-            var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-            let result = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-            if result <= 0 {
-                if kill(pid, 0) != 0 && errno == ESRCH { continue }
-                throw RenameError("Cannot verify all running processes. Quit other instances and retry. Original retained.")
-            }
-            guard String(cString: buffer) != executable else { throw RenameError("Another instance of this app is running. Quit all instances and retry. Original retained.") }
-        }
-        for app in NSWorkspace.shared.runningApplications where app.bundleURL?.standardizedFileURL == original.standardizedFileURL {
-            guard allowed.contains(app.processIdentifier) else { throw RenameError("Another instance of this app is running. Quit all instances and retry. Original retained.") }
-        }
+        try UpdateProcesses.requireOnlyInstance(original, allowed: allowed, registered: registeredInstances(original))
+    }
+    nonisolated private static func registeredInstances(_ original: URL) -> [pid_t] {
+        NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.standardizedFileURL == original.standardizedFileURL }.map(\.processIdentifier)
     }
     nonisolated static func install(_ path: String) throws {
         let plan = try JSONDecoder().decode(InstallPlan.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
         guard plan.original == Bundle.main.bundleURL, plan.transaction.deletingLastPathComponent() == plan.original.deletingLastPathComponent(), plan.transaction.lastPathComponent.hasPrefix(".batch-rename-update-") else { throw RenameError("Invalid install plan") }
         try UpdateInstaller.physical(plan.transaction)
+        let start = UpdateProcesses.startTime(plan.parent)
         guard plan.parent > 1, plan.parent != getpid(), UUID(uuidString: plan.token) != nil,
               let parent = NSRunningApplication(processIdentifier: plan.parent),
               parent.bundleURL == plan.original, parent.executableURL == Bundle.main.executableURL,
-              parent.launchDate == plan.parentLaunch, !parent.isTerminated else { throw RenameError("Parent identity could not be verified. Original retained.") }
+              parent.launchDate == plan.parentLaunch, !parent.isTerminated, let parentStart = start else { throw RenameError("Parent identity could not be verified. Original retained.") }
         try requireOnlyInstance(plan.original, allowed: [plan.parent, getpid()])
         let config = try UpdateConfiguration.load()
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -179,22 +171,13 @@ struct InstallPlan: Codable {
         try UpdateArchive.extract(archive, to: stage)
         let app = stage.appendingPathComponent("Batch Rename.app")
         try UpdateInstaller.validateBundle(app, manifest: plan.manifest)
-        try Data(plan.token.utf8).write(to: plan.transaction.appendingPathComponent("ready"), options: .withoutOverwriting)
-        for _ in 0..<120 {
-            if kill(plan.parent, 0) != 0 && errno == ESRCH { break }
-            guard let live = NSRunningApplication(processIdentifier: plan.parent), live.launchDate == plan.parentLaunch,
-                  live.bundleURL == plan.original else { throw RenameError("Parent identity changed or became uncertain. Original retained.") }
-            Thread.sleep(forTimeInterval: 0.5)
-        }
-        guard kill(plan.parent, 0) != 0 && errno == ESRCH else { throw RenameError("App did not exit; original retained") }
+        try UpdateHandoff.announceReady(original: plan.original, transaction: plan.transaction, token: plan.token)
+        // Ask the kernel, not NSRunningApplication, which can drop the app shortly before it has exited.
+        for _ in 0..<120 where UpdateProcesses.isRunning(plan.parent, startedAt: parentStart) { Thread.sleep(forTimeInterval: 0.5) }
+        guard !UpdateProcesses.isRunning(plan.parent, startedAt: parentStart) else { throw RenameError("The app did not quit. Original retained.") }
         try requireOnlyInstance(plan.original, allowed: [getpid()])
         let backup = plan.transaction.appendingPathComponent("previous.app")
-        // Record the original executable and metadata before moving it.
-        try UpdateInstaller.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", plan.original.path])
-        let originalCode = try Data(contentsOf: plan.original.appendingPathComponent("Contents/MacOS/BatchRename"))
-        try Data(SHA256.hash(data: originalCode)).write(to: plan.transaction.appendingPathComponent("original-code.sha256"), options: .withoutOverwriting)
-        let originalInfo = try Data(contentsOf: plan.original.appendingPathComponent("Contents/Info.plist"))
-        try originalInfo.write(to: plan.transaction.appendingPathComponent("original-info.plist"), options: .withoutOverwriting)
+        guard UpdateHandoff.isUnchanged(plan.original, since: plan.transaction) else { throw RenameError("This app changed while it was quitting. Original retained.") }
         let fixtureLaunchFailure = fixtureJournal != nil && FileManager.default.fileExists(atPath: plan.original.appendingPathComponent("Contents/Resources/FixtureLaunchFailure").path)
         try UpdateInstaller.replace(original: plan.original, staged: app, backup: backup) {
             if fixtureLaunchFailure {
@@ -220,27 +203,33 @@ struct InstallPlan: Codable {
     }
     @MainActor static func installFailed(_ path: String, error: Error) {
         var detail = error.localizedDescription
-        if let plan = validatedPlan(path) {
-            detail += "\n\nYour update files are retained at \(plan.transaction.path). If previous.app exists, quit all Batch Rename windows before moving it back to \(plan.original.path)."
-            try? Data(detail.utf8).write(to: plan.transaction.appendingPathComponent("NEEDS-RECOVERY.txt"), options: .atomic)
-            // replace() restores on launch failure. Only reopen a verified original, never the candidate or helper arguments.
-            if let expected = try? Data(contentsOf: plan.transaction.appendingPathComponent("original-info.plist")),
-               let actual = try? Data(contentsOf: plan.original.appendingPathComponent("Contents/Info.plist")), expected == actual,
-               let expectedCode = try? Data(contentsOf: plan.transaction.appendingPathComponent("original-code.sha256")),
-               let actualCode = try? Data(contentsOf: plan.original.appendingPathComponent("Contents/MacOS/BatchRename")),
-               expectedCode == Data(SHA256.hash(data: actualCode)),
-               (try? requireOnlyInstance(plan.original, allowed: [getpid()])) != nil,
-               (try? UpdateInstaller.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", plan.original.path])) != nil {
-                try? UpdateInstaller.run("/usr/bin/open", ["-g", plan.original.path])
+        let plan = validatedPlan(path)
+        if UpdateHandoff.leaveFailureToApp(detail, transaction: plan?.transaction, parentPath: UpdateProcesses.path(of: getppid()), ownPath: UpdateProcesses.path(of: getpid())) {
+            fputs("Update install failed: \(detail)\n", stderr); return
+        }
+        let replaced = plan.map { UpdateTransactions.hasBackup($0.transaction) } ?? false
+        var appShowsNotice = false
+        if let plan {
+            // Without previous.app nothing was replaced, so there is nothing to recover.
+            if replaced {
+                detail += "\n\nYour previous version is saved in \(plan.transaction.path). To restore it, quit all Batch Rename windows, then move previous.app back to \(plan.original.path)."
+                appShowsNotice = UpdateTransactions.recordRecovery(detail, in: plan.transaction)
             }
+            // Reopen the original if it was never replaced or replace() restored it. Never open the candidate.
+            // -n, because LaunchServices could otherwise activate this helper instead.
+            let others = UpdateProcesses.otherInstance(of: plan.original, allowed: [getpid()], registered: registeredInstances(plan.original))
+            if UpdateHandoff.canReopen(plan.original, transaction: plan.transaction, others: others) {
+                do { try UpdateInstaller.run("/usr/bin/open", ["-g", "-n", plan.original.path]) } catch { appShowsNotice = false }
+            } else { appShowsNotice = false }
         }
         fputs("Update install failed: \(detail)\n", stderr)
+        // The reopened app shows the recorded notice, so a second alert here would repeat it.
         // Fixture runs persist the same notice without presenting a modal dialog or stealing focus.
-        if fixtureJournal != nil { return }
-        let alert = NSAlert(); alert.messageText = "Update needs attention"; alert.informativeText = detail
+        if appShowsNotice || fixtureJournal != nil { return }
+        let alert = NSAlert(); alert.messageText = replaced ? "Update needs attention" : "Update not installed"; alert.informativeText = detail
         alert.addButton(withTitle: "OK")
-        if validatedPlan(path) != nil { alert.addButton(withTitle: "Show Recovery Files") }
-        if alert.runModal() == .alertSecondButtonReturn, let plan = validatedPlan(path) {
+        if replaced { alert.addButton(withTitle: "Show Recovery Files") }
+        if alert.runModal() == .alertSecondButtonReturn, let plan {
             NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: plan.transaction.path)
         }
     }
@@ -265,21 +254,25 @@ struct InstallPlan: Codable {
     }
     private static var cleanedUp = false
     static func acknowledge() {
-        guard AppDelegate.model?.startupHealthy == true else { return }
+        guard let model = AppDelegate.model else { return }
         let args = CommandLine.arguments
+        var active: URL?
         if args.count == 4, args[1] == "--update-health" {
             do {
                 let plan = try JSONDecoder().decode(InstallPlan.self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
+                active = plan.transaction
                 guard plan.original == Bundle.main.bundleURL, plan.token == args[3], UpdatePolicy.sameVersion(plan.manifest.version, Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String),
                       plan.transaction.deletingLastPathComponent() == plan.original.deletingLastPathComponent() else { throw RenameError("Install plan does not describe this app") }
                 try UpdateInstaller.physical(plan.transaction)
                 try UpdateInstaller.validateBundle(plan.original, manifest: plan.manifest)
-                try UpdateHealth.acknowledge(at: plan.transaction, token: args[3], expectedToken: plan.token, healthy: true)
+                try UpdateHealth.acknowledge(at: plan.transaction, token: args[3], expectedToken: plan.token, healthy: UpdateHealth.isAcceptable(engineHealthy: model.startupHealthy, at: plan.transaction))
             } catch { /* No acknowledgment means the backup remains available for recovery. */ }
         }
         // Housekeeping runs once per healthy launch, after any acknowledgment above.
-        guard !cleanedUp else { return }; cleanedUp = true
+        guard model.startupHealthy, !cleanedUp else { return }; cleanedUp = true
         let original = Bundle.main.bundleURL, info = Bundle.main.infoDictionary
+        // Before clearing markers, which would make an old attempt look recent.
+        UpdateTransactions.removeFailedAttempts(original: original, active: active)
         UpdateTransactions.clearResolvedRecovery(original: original, runningVersion: info?["CFBundleShortVersionString"] as? String, runningBuild: info?["CFBundleVersion"] as? String)
         UpdateTransactions.cleanUpAfterHealthyLaunch(original: original)
     }

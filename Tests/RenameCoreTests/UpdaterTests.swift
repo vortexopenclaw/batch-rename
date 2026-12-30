@@ -173,9 +173,69 @@ final class UpdaterTests: XCTestCase {
         XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.transaction.lastPathComponent), [otherVersion.lastPathComponent])
         XCTAssertThrowsError(try UpdateTransactions.dismissRecovery(root, original: original), "only update transactions")
     }
+    func testRecoveryNoticeRequiresAReplacedApp() throws {
+        let install = try root(), original = install.appendingPathComponent("Batch Rename.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: original, withIntermediateDirectories: true)
+        // As 0.1.4 leaves it after failing before the replacement.
+        let nothingReplaced = try makeTransaction(in: install, original: original, acknowledged: false, recovery: true)
+        try FileManager.default.removeItem(at: nothingReplaced.appendingPathComponent("previous.app"))
+        let replaced = try makeTransaction(in: install, original: original, acknowledged: false, recovery: true)
+        let otherApp = try makeTransaction(in: install, original: install.appendingPathComponent("Other.app"), acknowledged: false, recovery: true)
+        try FileManager.default.removeItem(at: otherApp.appendingPathComponent("previous.app"))
+        XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.transaction.lastPathComponent), [replaced.lastPathComponent], "never asks to recover an app that was not replaced")
+        UpdateTransactions.clearResolvedRecovery(original: original, runningVersion: "9.9.9", runningBuild: "99")
+        XCTAssertFalse(contents(nothingReplaced).contains("NEEDS-RECOVERY.txt"))
+        XCTAssertTrue(contents(replaced).isSuperset(of: ["NEEDS-RECOVERY.txt", "previous.app"]))
+        XCTAssertTrue(contents(otherApp).contains("NEEDS-RECOVERY.txt"), "another app's transaction is untouched")
+        // New failures follow the same rule.
+        XCTAssertFalse(UpdateTransactions.recordRecovery("notice", in: nothingReplaced))
+        XCTAssertFalse(contents(nothingReplaced).contains("NEEDS-RECOVERY.txt"))
+        XCTAssertTrue(UpdateTransactions.recordRecovery("notice", in: replaced))
+        XCTAssertEqual(UpdateTransactions.recoveryNotices(original: original).map(\.notice), ["notice"])
+    }
+    func testFailedAttemptsAreCleanedUpOnlyWhenNothingWasReplacedAndOldEnough() throws {
+        let install = try root(), original = install.appendingPathComponent("Batch Rename.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: original, withIntermediateDirectories: true)
+        func failed(named app: URL? = nil, _ change: (URL) throws -> Void = { _ in }) throws -> URL {
+            let transaction = try makeTransaction(in: install, original: app ?? original, acknowledged: false)
+            try FileManager.default.removeItem(at: transaction.appendingPathComponent("previous.app"))
+            try Data("candidate".utf8).write(to: transaction.appendingPathComponent("install/candidate"))
+            try change(transaction); return transaction
+        }
+        func add(_ name: String, to transaction: URL) throws { try Data(name.utf8).write(to: transaction.appendingPathComponent(name)) }
+        let plain = try failed { for name in ["NEEDS-RECOVERY.txt", "ready", "original-info.plist", "original-code.sha256"] { try add(name, to: $0) } }
+        let interruptedDownload = try failed { for name in ["plan.json", "install"] { try FileManager.default.removeItem(at: $0.appendingPathComponent(name)) } }
+        let extra = try failed { try add("keep-me", to: $0) }
+        let active = try failed()
+        let otherApp = try failed(named: install.appendingPathComponent("Other.app"))
+        let unreadablePlan = try failed { try Data("?".utf8).write(to: $0.appendingPathComponent("plan.json")) }
+        let acknowledged = try failed { try add("healthy", to: $0) }
+        let replaced = try makeTransaction(in: install, original: original, acknowledged: false)
+        // Only a directory with the exact transaction name, never a link to one or a lookalike.
+        let linkTarget = install.appendingPathComponent("elsewhere"), link = install.appendingPathComponent(".batch-rename-update-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: linkTarget, withIntermediateDirectories: false); try add("release.zip", to: linkTarget)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: linkTarget)
+        let lookalike = install.appendingPathComponent(".batch-rename-update-notes")
+        try FileManager.default.createDirectory(at: lookalike, withIntermediateDirectories: false); try add("release.zip", to: lookalike)
+        // A remnant that is itself a link is unlinked, never followed.
+        let linkedStage = try failed { try FileManager.default.createSymbolicLink(at: $0.appendingPathComponent("stage"), withDestinationURL: linkTarget) }
+        let all = [plain, interruptedDownload, extra, active, otherApp, unreadablePlan, acknowledged, replaced, lookalike, linkedStage]
+        let before = Dictionary(uniqueKeysWithValues: all.map { ($0, contents($0)) })
+        func clean(after seconds: TimeInterval) { UpdateTransactions.removeFailedAttempts(original: original, active: active, now: Date().addingTimeInterval(seconds)) }
+        for young in [0, 23 * 3600, -86_400 * 30] as [TimeInterval] {
+            clean(after: young)
+            for transaction in all { XCTAssertEqual(contents(transaction), before[transaction], "too recent to judge") }
+        }
+        clean(after: 25 * 3600)
+        for gone in [plain, interruptedDownload, linkedStage] { XCTAssertFalse(FileManager.default.fileExists(atPath: gone.path)) }
+        XCTAssertEqual(contents(extra), ["plan.json", "keep-me"], "unknown files keep the folder")
+        for kept in [active, otherApp, unreadablePlan, acknowledged, replaced, lookalike] { XCTAssertEqual(contents(kept), before[kept]) }
+        XCTAssertEqual(contents(linkTarget), ["release.zip"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: link.path))
+    }
     func testStreamingDownloadIsOwnerOnlyHashedAndBounded() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
-        let fetcher = UpdateFetcher(userAgent: fixtureUserAgent), root = try root()
+        let fetcher = UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []), root = try root()
         let large = URL(string: "https://example.invalid/large")!, file = root.appendingPathComponent("release.zip")
         let digest = try await fetcher.download(large, to: file, limit: DownloadFixture.large.count, configuration: configuration)
         XCTAssertEqual(digest, sha256Hex(DownloadFixture.large))
@@ -223,13 +283,26 @@ final class UpdaterTests: XCTestCase {
         DownloadFixture.bundle = archive
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
         let transaction = try await UpdateTransactions.prepare(original: original, manifest: manifest) {
-            try await UpdateFetcher(userAgent: fixtureUserAgent).download(URL(string: "https://example.invalid/bundle")!, to: $0, limit: 256 * 1024 * 1024, configuration: configuration)
+            try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).download(URL(string: "https://example.invalid/bundle")!, to: $0, limit: 256 * 1024 * 1024, configuration: configuration)
         }
         XCTAssertEqual(try updateTransactions(in: install), [transaction.lastPathComponent])
         XCTAssertEqual(try posixMode(transaction), 0o700)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: transaction.path), ["release.zip"])
         XCTAssertEqual(try posixMode(transaction.appendingPathComponent("release.zip")), 0o600)
         XCTAssertEqual(try Data(contentsOf: transaction.appendingPathComponent("release.zip")), archive)
+    }
+    func testTranslocatedAppIsToldToMoveToApplications() throws {
+        let root = try root(), real = root.appendingPathComponent("real"), link = root.appendingPathComponent("link")
+        let moved = "Move Batch Rename to the Applications folder and reopen it, then check for updates again."
+        try FileManager.default.createDirectory(at: real.appendingPathComponent("AppTranslocation/ABC/d/Batch Rename.app"), withIntermediateDirectories: true)
+        // Real translocation paths resolve through a link (/var to /private/var), which must not win.
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        for base in [real, link] {
+            XCTAssertThrowsError(try UpdateTransactions.checkInstallLocation(base.appendingPathComponent("AppTranslocation/ABC/d/Batch Rename.app"))) { XCTAssertEqual($0.localizedDescription, moved) }
+        }
+        try FileManager.default.createDirectory(at: real.appendingPathComponent("Batch Rename.app"), withIntermediateDirectories: true)
+        XCTAssertThrowsError(try UpdateTransactions.checkInstallLocation(link.appendingPathComponent("Batch Rename.app"))) { XCTAssertTrue($0.localizedDescription.contains("symbolic links")) }
+        XCTAssertNoThrow(try UpdateTransactions.checkInstallLocation(real.appendingPathComponent("Batch Rename.app")))
     }
     func testRestrictedArchiveAndMaliciousPaths() throws {
         let root = try root(), destination = root.appendingPathComponent("good")
@@ -295,9 +368,9 @@ final class UpdaterTests: XCTestCase {
     func testDownloadFailuresAndBounds() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
         for path in ["fail", "404", "too-large"] {
-            do { _ = try await UpdateFetcher(userAgent: fixtureUserAgent).fetch(URL(string: "https://example.invalid/" + path)!, limit: path == "too-large" ? 3 : 100, configuration: configuration); XCTFail("Accepted \(path)") } catch {}
+            do { _ = try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).fetch(URL(string: "https://example.invalid/" + path)!, limit: path == "too-large" ? 3 : 100, configuration: configuration); XCTFail("Accepted \(path)") } catch {}
         }
-        let data = try await UpdateFetcher(userAgent: fixtureUserAgent).fetch(URL(string: "https://example.invalid/good")!, limit: 100, configuration: configuration)
+        let data = try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).fetch(URL(string: "https://example.invalid/good")!, limit: 100, configuration: configuration)
         XCTAssertEqual(data, Data("fixture".utf8))
     }
     func testUserAgentComesFromRunningBundle() throws {
