@@ -21,7 +21,8 @@ public struct UpdateConfiguration: Codable {
 /// Redirects are rejected: only the two explicitly configured HTTPS endpoints are contacted.
 public final class UpdateFetcher: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     public let userAgent: String
-    public init(userAgent: String) { self.userAgent = userAgent }
+    let retryDelays: [TimeInterval]
+    public init(userAgent: String, retryDelays: [TimeInterval] = [1, 3]) { self.userAgent = userAgent; self.retryDelays = retryDelays }
     public convenience init(bundle: Bundle = .main) { self.init(userAgent: Self.userAgent(info: bundle.infoDictionary)) }
     /// Identifies the running bundle; malformed metadata is reported as `unknown`, never copied into the header.
     public static func userAgent(info: [String: Any]?) -> String {
@@ -30,6 +31,22 @@ public final class UpdateFetcher: NSObject, URLSessionTaskDelegate, @unchecked S
         return "BatchRename/\(version) (\(build)) CFNetwork/Darwin"
     }
     public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+    /// The server answered, but with a status that says to try again.
+    private struct Unavailable: Error {}
+    private static let transientCodes: Set<URLError.Code> = [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed]
+    /// Repeats `attempt` only for connection problems and busy servers, once per entry in `retryDelays`.
+    /// Rejected content, other statuses, and cancellation end it at once.
+    func retrying<T>(_ attempt: () async throws -> T) async throws -> T {
+        var delays = retryDelays.makeIterator()
+        while true {
+            try Task.checkCancellation()
+            do { return try await attempt() }
+            catch let error where error is Unavailable || (error as? URLError).map({ Self.transientCodes.contains($0.code) }) == true {
+                guard let delay = delays.next() else { throw RenameError("The update server could not be reached. Try again in a few minutes.") }
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+        }
+    }
     func open(_ url: URL, limit: Int, configuration: URLSessionConfiguration) async throws -> (URLSession.AsyncBytes, URLSession) {
         guard url.scheme == "https" else { throw RenameError("HTTPS is required") }
         configuration.timeoutIntervalForRequest = 30; configuration.timeoutIntervalForResource = 180
@@ -39,11 +56,15 @@ public final class UpdateFetcher: NSObject, URLSessionTaskDelegate, @unchecked S
         request.setValue("application/json, application/zip, application/octet-stream", forHTTPHeaderField: "Accept")
         do {
             let (bytes, response) = try await session.bytes(for: request)
+            if let status = (response as? HTTPURLResponse)?.statusCode, status == 429 || (500...599).contains(status) { throw Unavailable() }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200, response.expectedContentLength <= limit else { throw RenameError("Update download rejected") }
             return (bytes, session)
         } catch { session.invalidateAndCancel(); throw error }
     }
     public func fetch(_ url: URL, limit: Int, configuration: URLSessionConfiguration = .ephemeral) async throws -> Data {
+        try await retrying { try await fetchOnce(url, limit: limit, configuration: configuration) }
+    }
+    private func fetchOnce(_ url: URL, limit: Int, configuration: URLSessionConfiguration) async throws -> Data {
         let (bytes, session) = try await open(url, limit: limit, configuration: configuration)
         defer { session.invalidateAndCancel() }
         var data = Data()
@@ -56,6 +77,10 @@ extension UpdateFetcher {
     /// Streams to a new owner-only file while hashing, so memory stays bounded by one chunk.
     /// Returns the lowercase hex SHA-256. Refuses existing paths and links; removes partial output on failure.
     public func download(_ url: URL, to file: URL, limit: Int, configuration: URLSessionConfiguration = .ephemeral) async throws -> String {
+        // Each attempt creates the file and removes it on failure, so a retry never appends.
+        try await retrying { try await downloadOnce(url, to: file, limit: limit, configuration: configuration) }
+    }
+    private func downloadOnce(_ url: URL, to file: URL, limit: Int, configuration: URLSessionConfiguration) async throws -> String {
         let descriptor = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw RenameError("Cannot create update download file: \(errno)") }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)

@@ -235,7 +235,7 @@ final class UpdaterTests: XCTestCase {
     }
     func testStreamingDownloadIsOwnerOnlyHashedAndBounded() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
-        let fetcher = UpdateFetcher(userAgent: fixtureUserAgent), root = try root()
+        let fetcher = UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []), root = try root()
         let large = URL(string: "https://example.invalid/large")!, file = root.appendingPathComponent("release.zip")
         let digest = try await fetcher.download(large, to: file, limit: DownloadFixture.large.count, configuration: configuration)
         XCTAssertEqual(digest, sha256Hex(DownloadFixture.large))
@@ -283,7 +283,7 @@ final class UpdaterTests: XCTestCase {
         DownloadFixture.bundle = archive
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
         let transaction = try await UpdateTransactions.prepare(original: original, manifest: manifest) {
-            try await UpdateFetcher(userAgent: fixtureUserAgent).download(URL(string: "https://example.invalid/bundle")!, to: $0, limit: 256 * 1024 * 1024, configuration: configuration)
+            try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).download(URL(string: "https://example.invalid/bundle")!, to: $0, limit: 256 * 1024 * 1024, configuration: configuration)
         }
         XCTAssertEqual(try updateTransactions(in: install), [transaction.lastPathComponent])
         XCTAssertEqual(try posixMode(transaction), 0o700)
@@ -368,9 +368,9 @@ final class UpdaterTests: XCTestCase {
     func testDownloadFailuresAndBounds() async throws {
         let configuration = URLSessionConfiguration.ephemeral; configuration.protocolClasses = [DownloadFixture.self]
         for path in ["fail", "404", "too-large"] {
-            do { _ = try await UpdateFetcher(userAgent: fixtureUserAgent).fetch(URL(string: "https://example.invalid/" + path)!, limit: path == "too-large" ? 3 : 100, configuration: configuration); XCTFail("Accepted \(path)") } catch {}
+            do { _ = try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).fetch(URL(string: "https://example.invalid/" + path)!, limit: path == "too-large" ? 3 : 100, configuration: configuration); XCTFail("Accepted \(path)") } catch {}
         }
-        let data = try await UpdateFetcher(userAgent: fixtureUserAgent).fetch(URL(string: "https://example.invalid/good")!, limit: 100, configuration: configuration)
+        let data = try await UpdateFetcher(userAgent: fixtureUserAgent, retryDelays: []).fetch(URL(string: "https://example.invalid/good")!, limit: 100, configuration: configuration)
         XCTAssertEqual(data, Data("fixture".utf8))
     }
     func testUserAgentComesFromRunningBundle() throws {
