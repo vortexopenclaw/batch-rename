@@ -82,6 +82,18 @@ final class UpdateProcessTests: ScratchTestCase {
         XCTAssertEqual(kill(pid, 0), -1); XCTAssertEqual(errno, ESRCH)
         XCTAssertNoThrow(try check(original.bundle, registered: [pid]), "gone")
     }
+    func testExitIsRecognizedByProcessIdentity() throws {
+        let original = try app("Batch Rename"), pid = try spawn(original.executable)
+        let start = try XCTUnwrap(UpdateProcesses.startTime(pid))
+        XCTAssertLessThan(abs(start.timeIntervalSinceNow), 60)
+        XCTAssertTrue(UpdateProcesses.isRunning(pid, startedAt: start))
+        XCTAssertFalse(UpdateProcesses.isRunning(pid, startedAt: start.addingTimeInterval(-1)), "a reused ID is another process")
+        makeZombie(pid)
+        XCTAssertFalse(UpdateProcesses.isRunning(pid, startedAt: start))
+        end(pid)
+        XCTAssertFalse(UpdateProcesses.isRunning(pid, startedAt: start))
+        XCTAssertNil(UpdateProcesses.startTime(pid))
+    }
     func testUnrelatedProgramWithDeletedBinaryDoesNotBlock() throws {
         let original = try app("Batch Rename"), other = try app("Other", executable: "Other"), pid = try spawn(other.executable)
         defer { end(pid) }

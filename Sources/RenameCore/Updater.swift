@@ -122,6 +122,18 @@ public enum UpdateProcesses {
         if case .gone = kernel(pid) { return true }
         return false
     }
+    /// Kernel start time, which together with the ID identifies one process.
+    public static func startTime(_ pid: pid_t) -> Date? {
+        guard case .process(let info) = kernel(pid) else { return nil }
+        let time = info.kp_proc.p_un.__p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_usec) / 1_000_000)
+    }
+    /// False once that exact process has exited, even if its ID has been reused.
+    public static func isRunning(_ pid: pid_t, startedAt start: Date) -> Bool {
+        if hasExited(pid) { return false }
+        guard let current = startTime(pid) else { return !hasExited(pid) }
+        return current == start
+    }
     enum Kernel { case gone, process(kinfo_proc), unknown }
     /// A zombie counts as gone: it has exited and only its exit status remains.
     static func kernel(_ pid: pid_t) -> Kernel {
@@ -384,6 +396,39 @@ public enum UpdateInstaller {
             let failed = backup.deletingLastPathComponent().appendingPathComponent("failed-" + UUID().uuidString + ".app")
             do { try move(original, failed); try restore() } catch { /* Original remains in backup if rollback cannot complete. */ }
             throw error
+        }
+    }
+}
+
+/// The steps between the app that is quitting and the helper that replaces it.
+public enum UpdateHandoff {
+    static let readyFile = "ready"
+    /// Tells the app it may quit. The records that allow reopening it are written first,
+    /// because any later check can fail after the app has quit.
+    public static func announceReady(original: URL, transaction: URL, token: String) throws {
+        let info = try Data(contentsOf: original.appendingPathComponent("Contents/Info.plist"))
+        let code = try Data(contentsOf: original.appendingPathComponent("Contents/MacOS/BatchRename"))
+        try info.write(to: transaction.appendingPathComponent("original-info.plist"), options: .withoutOverwriting)
+        try Data(SHA256.hash(data: code)).write(to: transaction.appendingPathComponent("original-code.sha256"), options: .withoutOverwriting)
+        guard isUnchanged(original, since: transaction) else { throw RenameError("This app could not be verified, so it was not updated. Original retained.") }
+        try Data(token.utf8).write(to: transaction.appendingPathComponent(readyFile), options: .withoutOverwriting)
+    }
+    /// The app at `original` is still the one recorded by `announceReady`, never a candidate.
+    public static func isUnchanged(_ original: URL, since transaction: URL) -> Bool {
+        guard let expected = try? Data(contentsOf: transaction.appendingPathComponent("original-info.plist")),
+              let actual = try? Data(contentsOf: original.appendingPathComponent("Contents/Info.plist")), expected == actual,
+              let expectedCode = try? Data(contentsOf: transaction.appendingPathComponent("original-code.sha256")),
+              let actualCode = try? Data(contentsOf: original.appendingPathComponent("Contents/MacOS/BatchRename")) else { return false }
+        return expectedCode == Data(SHA256.hash(data: actualCode))
+            && (try? UpdateInstaller.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", original.path])) != nil
+    }
+    /// Whether a failed helper may open `original` again after the app has quit.
+    public static func canReopen(_ original: URL, transaction: URL, others: UpdateProcesses.Finding) -> Bool {
+        switch others {
+        case .running: return false
+        // Before a replacement, the worst case is a second copy of the same app.
+        case .uncertain where UpdateTransactions.hasBackup(transaction): return false
+        case .uncertain, .none: return isUnchanged(original, since: transaction)
         }
     }
 }

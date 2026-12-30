@@ -1,7 +1,6 @@
 import Foundation
 import AppKit
 import Darwin
-import CryptoKit
 import RenameCore
 
 /// Persisted helper input. Field names and types are shared with installed 0.1.x helpers and
@@ -138,17 +137,20 @@ struct InstallPlan: Codable {
     }
     /// LaunchServices omits direct executable launches, so the kernel's process list is checked too.
     nonisolated static func requireOnlyInstance(_ original: URL, allowed: Set<pid_t>) throws {
-        let registered = NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.standardizedFileURL == original.standardizedFileURL }.map(\.processIdentifier)
-        try UpdateProcesses.requireOnlyInstance(original, allowed: allowed, registered: registered)
+        try UpdateProcesses.requireOnlyInstance(original, allowed: allowed, registered: registeredInstances(original))
+    }
+    nonisolated private static func registeredInstances(_ original: URL) -> [pid_t] {
+        NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.standardizedFileURL == original.standardizedFileURL }.map(\.processIdentifier)
     }
     nonisolated static func install(_ path: String) throws {
         let plan = try JSONDecoder().decode(InstallPlan.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
         guard plan.original == Bundle.main.bundleURL, plan.transaction.deletingLastPathComponent() == plan.original.deletingLastPathComponent(), plan.transaction.lastPathComponent.hasPrefix(".batch-rename-update-") else { throw RenameError("Invalid install plan") }
         try UpdateInstaller.physical(plan.transaction)
+        let start = UpdateProcesses.startTime(plan.parent)
         guard plan.parent > 1, plan.parent != getpid(), UUID(uuidString: plan.token) != nil,
               let parent = NSRunningApplication(processIdentifier: plan.parent),
               parent.bundleURL == plan.original, parent.executableURL == Bundle.main.executableURL,
-              parent.launchDate == plan.parentLaunch, !parent.isTerminated else { throw RenameError("Parent identity could not be verified. Original retained.") }
+              parent.launchDate == plan.parentLaunch, !parent.isTerminated, let parentStart = start else { throw RenameError("Parent identity could not be verified. Original retained.") }
         try requireOnlyInstance(plan.original, allowed: [plan.parent, getpid()])
         let config = try UpdateConfiguration.load()
         let os = ProcessInfo.processInfo.operatingSystemVersion
@@ -161,22 +163,13 @@ struct InstallPlan: Codable {
         try UpdateArchive.extract(archive, to: stage)
         let app = stage.appendingPathComponent("Batch Rename.app")
         try UpdateInstaller.validateBundle(app, manifest: plan.manifest)
-        try Data(plan.token.utf8).write(to: plan.transaction.appendingPathComponent("ready"), options: .withoutOverwriting)
-        for _ in 0..<120 {
-            if kill(plan.parent, 0) != 0 && errno == ESRCH { break }
-            guard let live = NSRunningApplication(processIdentifier: plan.parent), live.launchDate == plan.parentLaunch,
-                  live.bundleURL == plan.original else { throw RenameError("Parent identity changed or became uncertain. Original retained.") }
-            Thread.sleep(forTimeInterval: 0.5)
-        }
-        guard kill(plan.parent, 0) != 0 && errno == ESRCH else { throw RenameError("App did not exit; original retained") }
+        try UpdateHandoff.announceReady(original: plan.original, transaction: plan.transaction, token: plan.token)
+        // Ask the kernel, not NSRunningApplication, which can drop the app shortly before it has exited.
+        for _ in 0..<120 where UpdateProcesses.isRunning(plan.parent, startedAt: parentStart) { Thread.sleep(forTimeInterval: 0.5) }
+        guard !UpdateProcesses.isRunning(plan.parent, startedAt: parentStart) else { throw RenameError("The app did not quit. Original retained.") }
         try requireOnlyInstance(plan.original, allowed: [getpid()])
         let backup = plan.transaction.appendingPathComponent("previous.app")
-        // Record the original executable and metadata before moving it.
-        try UpdateInstaller.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", plan.original.path])
-        let originalCode = try Data(contentsOf: plan.original.appendingPathComponent("Contents/MacOS/BatchRename"))
-        try Data(SHA256.hash(data: originalCode)).write(to: plan.transaction.appendingPathComponent("original-code.sha256"), options: .withoutOverwriting)
-        let originalInfo = try Data(contentsOf: plan.original.appendingPathComponent("Contents/Info.plist"))
-        try originalInfo.write(to: plan.transaction.appendingPathComponent("original-info.plist"), options: .withoutOverwriting)
+        guard UpdateHandoff.isUnchanged(plan.original, since: plan.transaction) else { throw RenameError("This app changed while it was quitting. Original retained.") }
         let fixtureLaunchFailure = fixtureJournal != nil && FileManager.default.fileExists(atPath: plan.original.appendingPathComponent("Contents/Resources/FixtureLaunchFailure").path)
         try UpdateInstaller.replace(original: plan.original, staged: app, backup: backup) {
             if fixtureLaunchFailure {
@@ -208,15 +201,11 @@ struct InstallPlan: Codable {
                 detail += "\n\nYour previous version is saved in \(plan.transaction.path). To restore it, quit all Batch Rename windows, then move previous.app back to \(plan.original.path)."
                 UpdateTransactions.recordRecovery(detail, in: plan.transaction)
             }
-            // replace() restores on launch failure. Only reopen a verified original, never the candidate or helper arguments.
-            if let expected = try? Data(contentsOf: plan.transaction.appendingPathComponent("original-info.plist")),
-               let actual = try? Data(contentsOf: plan.original.appendingPathComponent("Contents/Info.plist")), expected == actual,
-               let expectedCode = try? Data(contentsOf: plan.transaction.appendingPathComponent("original-code.sha256")),
-               let actualCode = try? Data(contentsOf: plan.original.appendingPathComponent("Contents/MacOS/BatchRename")),
-               expectedCode == Data(SHA256.hash(data: actualCode)),
-               (try? requireOnlyInstance(plan.original, allowed: [getpid()])) != nil,
-               (try? UpdateInstaller.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", plan.original.path])) != nil {
-                try? UpdateInstaller.run("/usr/bin/open", ["-g", plan.original.path])
+            // Reopen the original if it was never replaced or replace() restored it. Never open the candidate.
+            // -n, because LaunchServices could otherwise activate this helper instead.
+            let others = UpdateProcesses.otherInstance(of: plan.original, allowed: [getpid()], registered: registeredInstances(plan.original))
+            if UpdateHandoff.canReopen(plan.original, transaction: plan.transaction, others: others) {
+                try? UpdateInstaller.run("/usr/bin/open", ["-g", "-n", plan.original.path])
             }
         }
         fputs("Update install failed: \(detail)\n", stderr)
