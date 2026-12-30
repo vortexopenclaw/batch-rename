@@ -567,7 +567,7 @@ public struct ApplyOutcome: Equatable, Sendable {
 public struct BatchSummary: Identifiable {
     public let id: UUID
     public let date: Date?
-    /// User items renamed in this batch.
+    /// User items whose rename is still in effect.
     public let count: Int
     public let examples: [(from: String, to: String)]
     /// Any rename in the batch is still in effect.
@@ -629,10 +629,11 @@ public final class Engine {
         return order.reversed().compactMap { batch in
             let steps = members[batch]!
             guard steps.contains(where: \.applied) else { return nil }
-            let items = steps.filter { $0.done && !Self.isTemporary($0.destination) }
+            // The first hop of a case change stands for the item, as undo counts it.
+            let items = steps.filter { $0.applied && !Self.isTemporary($0.source) }
             let examples = items.prefix(3).map { step -> (from: String, to: String) in
-                let origin = Self.isTemporary(step.source) ? (steps.first { $0.destination == step.source }?.source ?? step.source) : step.source
-                return (from: name(origin), to: name(step.destination))
+                let final = Self.isTemporary(step.destination) ? (steps.first { $0.source == step.destination }?.destination ?? step.source) : step.destination
+                return (from: name(step.source), to: name(final))
             }
             return BatchSummary(id: batch, date: steps.first?.date, count: items.count, examples: examples, applied: true)
         }

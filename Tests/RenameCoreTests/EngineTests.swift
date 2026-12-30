@@ -270,6 +270,19 @@ final class EngineProgressHistoryTests: ScratchTestCase {
         XCTAssertEqual(e.history.map(\.id), [ids[2]])
         XCTAssertThrowsError(try e.undo(through: UUID()))
     }
+    func testBatchCountShowsWhatIsStillApplied() throws {
+        let paths = try ["clip a.txt", "clip b.txt", "clip c.txt", "clip d.txt"].map { try file($0) }, e = try engine()
+        var op = operation("CLIP"); op.action = .replace; op.search = "clip" // Two journaled hops per item.
+        try e.apply(Planner.plan(paths.map { try Entry($0) }, operation: op))
+        XCTAssertEqual(e.history.map(\.count), [4])
+        for name in ["CLIP b.txt", "CLIP d.txt"] {
+            let handle = try FileHandle(forWritingTo: root.appendingPathComponent(name)); try handle.write(contentsOf: Data("edited".utf8)); try handle.close()
+        }
+        XCTAssertEqual(try e.undo().renamed, 2)
+        XCTAssertEqual(e.history.map(\.count), [2])
+        XCTAssertEqual(e.history.first?.examples.map(\.from), ["clip b.txt", "clip d.txt"])
+        XCTAssertEqual(e.history.first?.examples.map(\.to), ["CLIP b.txt", "CLIP d.txt"])
+    }
     func testUndoThroughContinuesPastFailure() throws {
         let a = try file("a.txt"), b = try file("b.txt"), c = try file("c.txt")
         var e: Engine? = try engine()
