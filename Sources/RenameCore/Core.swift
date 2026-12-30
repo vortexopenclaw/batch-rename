@@ -246,6 +246,18 @@ public func companionGroupKey(for name: String) -> String {
     }
     return stem.lowercased()
 }
+/// Files a camera writes next to a clip. Generic types such as `.log` and `.txt` are left out on
+/// purpose: any app writes them, and a wrong companion would be renamed without being asked for.
+/// `.gps` and `.3gf` are BlackVue location and sensor data.
+enum CompanionTypes {
+    static let videos: Set<String> = ["mp4", "mov", "avi", "mkv", "ts", "m4v", "insv", "360"]
+    static let sidecars: Set<String> = ["lrv", "thm", "srt", "gpx", "nmea", "sub", "gps", "3gf"]
+    static let stills: Set<String> = ["jpg", "jpeg"]
+    private static func type(_ name: String) -> String { (name as NSString).pathExtension.lowercased() }
+    /// An added file that brings its companions along.
+    static func leads(_ name: String) -> Bool { let t = type(name); return videos.contains(t) || sidecars.contains(t) }
+    static func follows(_ name: String) -> Bool { leads(name) || stills.contains(type(name)) }
+}
 
 public struct ScanReport: Sendable {
     public var entries: [Entry]
@@ -257,7 +269,8 @@ public struct ScanReport: Sendable {
 public struct Inventory: Sendable {
     public var roots: [String] = []
     public var files = true, folders = false, recursive = false
-    /// Explicitly added regular files also add sibling files with the same `companionGroupKey`.
+    /// Explicitly added clips and camera sidecars also add sibling camera files with the same
+    /// `companionGroupKey`.
     public var includeCompanions = false
     public init() {}
     public mutating func append(_ paths: [String]) {
@@ -287,6 +300,15 @@ public struct Inventory: Sendable {
             do { let names = try directoryNames(path).sorted(); listings[path] = names; return names }
             catch { issues.append(error.localizedDescription); return nil }
         }
+        var companions: [String: [String: [String]]] = [:]
+        /// Camera files by group, built once per folder.
+        func groups(_ path: String) -> [String: [String]] {
+            if let cached = companions[path] { return cached }
+            let names = (list(path) ?? []).filter { !$0.hasPrefix(".") && CompanionTypes.follows($0) }
+            let index = Dictionary(grouping: names, by: companionGroupKey)
+            companions[path] = index
+            return index
+        }
         func visit(_ path: String, explicit: Bool, device: Int32?) {
             let e: Entry
             do { e = try Entry(path) } catch {
@@ -299,10 +321,9 @@ public struct Inventory: Sendable {
             let newlySeen = seen.insert(key).inserted
             if !newlySeen && !explicit { return }
             if newlySeen && (e.identity.folder ? folders : files) { result.append(e) }
-            if explicit && includeCompanions && e.identity.kind == UInt16(S_IFREG) {
+            if explicit && includeCompanions && e.identity.kind == UInt16(S_IFREG) && CompanionTypes.leads(e.name) {
                 let parent = URL(fileURLWithPath: e.path).deletingLastPathComponent().path
-                let group = companionGroupKey(for: e.name)
-                for name in list(parent) ?? [] where !name.hasPrefix(".") && companionGroupKey(for: name) == group {
+                for name in groups(parent)[companionGroupKey(for: e.name)] ?? [] {
                     let child = URL(fileURLWithPath: parent).appendingPathComponent(name).path
                     guard let ci = try? Identity.read(child), ci.kind == UInt16(S_IFREG), ci.device == e.identity.device else { continue }
                     visit(child, explicit: false, device: e.identity.device)
