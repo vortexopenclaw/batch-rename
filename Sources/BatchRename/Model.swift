@@ -246,7 +246,7 @@ struct PathMap {
     // MARK: Installation and quitting
 
     func beginInstallation() -> Bool {
-        guard startupHealthy, state == .idle else { return false }
+        guard state == .idle else { return false }
         state = .installing; inlineEditing = false
         return true
     }
@@ -766,7 +766,7 @@ struct PathMap {
                 })
             }
             // Compaction can prune old batches, so identify this batch by step id.
-            let steps = engine.steps.filter { !before.contains($0.id) && $0.done && !$0.undone }
+            let steps = engine.steps.filter { !before.contains($0.id) && $0.applied }
             let destinations = Set(steps.map(\.destination))
             let completed = plan.filter { destinations.contains($0.destination) }
             let completedFolders = completed.filter { $0.entry.identity.folder }.count
@@ -814,7 +814,7 @@ struct PathMap {
         generation += 1
         let throttle = ProgressThrottle(), restored = Counter()
         worker.async {
-            let before = engine.steps.filter { $0.done && !$0.undone }
+            let before = engine.steps.filter(\.applied)
             let progress: (Int, Int) -> Void = { done, total in
                 restored.value = done
                 guard throttle.shouldPost(done: done, total: total) else { return }
@@ -837,11 +837,12 @@ struct PathMap {
         refreshHistory()
         notes = queuedNotes; queuedNotes = []
         switch result {
-        // INTEGRATION: once `ApplyOutcome.skipped` exists, use
-        // ModelText.restored(outcome.renamed, missing: outcome.skipped.filter(\.missing).count,
-        //                    failures: outcome.skipped.filter { !$0.missing }.map(\.reason))
-        // and first drop the missing paths from `inventory.roots`, or the rescan reports them again.
-        case .success(let outcome): self.outcome = ModelText.restored(outcome.renamed)
+        case .success(let outcome):
+            // Already reported here; the rescan must not report these roots again.
+            let missing = Set(outcome.skipped.filter(\.missing).map(\.path))
+            inventory.roots.removeAll { missing.contains($0) }
+            self.outcome = ModelText.restored(outcome.renamed, missing: missing.count,
+                                              failures: outcome.skipped.filter { !$0.missing }.map(\.reason))
         case .failure(let error):
             // An ancestor may already have been restored before a child was rejected.
             outcome = ModelText.undoStopped(error.localizedDescription) + (restored > 0 ? " " + ModelText.restored(restored) : "")

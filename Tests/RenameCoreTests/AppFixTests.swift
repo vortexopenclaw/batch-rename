@@ -335,5 +335,22 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertEqual(SettingsStore(defaults: scratchDefaults()).recentTexts, [])
         XCTAssertNil(UserDefaults.standard.stringArray(forKey: "RecentTexts"))
     }
+    @MainActor func testIntegratedPartialUndo() async throws {
+        let m = try await model(try ["a.txt", "b.txt", "c.txt"].map { try file($0) })
+        m.apply(); try await waitForIdle(m)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("aX.txt"))
+        try append("edited", to: root.appendingPathComponent("bX.txt").path)
+        m.undo(); try await waitForIdle(m)
+        XCTAssertTrue(m.message.hasPrefix("Restored 1 item. 1 item no longer exists. 1 item could not be restored: "), m.message)
+        XCTAssertFalse(m.message.contains("Skipped"), m.message)
+        XCTAssertEqual(Set(m.rows.map { "\($0.entry.name) \($0.done)" }), ["bX.txt true", "c.txt false"])
+        // Everything restorable goes, the gone item alone is left: its batch may be pruned.
+        let d = root.appendingPathComponent("two"); let x = try file("x.txt", in: d), y = try file("y.txt", in: d)
+        let n = makeModel(root.appendingPathComponent("j2/undo.json")); n.operation.text = "X"
+        n.add([url(x), url(y)]); try await waitForIdle(n); n.apply(); try await waitForIdle(n)
+        try FileManager.default.removeItem(at: d.appendingPathComponent("xX.txt"))
+        n.undo(); try await waitForIdle(n)
+        XCTAssertEqual(n.rows.map(\.entry.name), ["y.txt"])
+    }
 }
 #endif

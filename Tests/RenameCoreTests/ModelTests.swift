@@ -308,7 +308,7 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(model.busy)
         XCTAssertEqual(model.pendingCount, 0)
         XCTAssertTrue(model.message.contains("Rename unavailable"))
-        XCTAssertFalse(model.beginInstallation())
+        XCTAssertTrue(model.beginInstallation()); model.endInstallation()
         model.apply(); model.clear(); model.operation.text = "Y"
         XCTAssertEqual(model.pendingCount, 0)
         XCTAssertTrue(model.message.contains("Rename unavailable"))
