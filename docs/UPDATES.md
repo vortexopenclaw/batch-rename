@@ -19,7 +19,7 @@ One `manifest.json` carries two Ed25519 signatures made with the same release ke
 ```json
 {
   "assetKey": "batch-rename/releases/batch-rename-0_1_5-6-<sha256>.zip",
-  "build": "5",
+  "build": "6",
   "bundleIdentifier": "com.vortexopenclaw.batch-rename",
   "downloadURL": "https://batch-rename-updates.vortexradar.workers.dev/batch-rename/download",
   "envelope": {
@@ -58,7 +58,7 @@ Archives must be produced by `scripts/release-update.py`. The reader accepts onl
 
 The helper is a mode of the already installed executable, started before the app quits. There is no launcher app, shell interpolation, privilege elevation, or quarantine stripping. The helper revalidates the manifest (including the sequence) and archive, extracts the authenticated bytes again, checks exact bundle ID, version, build, executable name, minimum macOS, and `codesign --verify --deep --strict`. It then records the original's `Info.plist` and executable hash, verifies the original's signature, and writes `ready`.
 
-The app waits up to 60 seconds for `ready` and quits only then. A helper that fails earlier writes its reason to `failure.txt` and exits without an alert, and the app shows that reason at once. After `ready`, the helper reports any failure. So one process shows each failure.
+The app waits up to 60 seconds for `ready` and quits only then, and only if the helper is still running. A helper that fails earlier writes its reason to `failure.txt` and exits without an alert, and the app shows that reason at once. After `ready`, the helper reports any failure. So one process shows each failure.
 
 The helper waits up to 60 seconds for the app to exit, identified by process ID and kernel start time, and checks that the original is unchanged. Exclusive renames move the original to `previous.app` in the transaction directory and the candidate to the original path. If the move fails, the original is restored. If launching fails, the candidate is kept as `failed-<UUID>.app` and the original is restored. An occupied destination is never overwritten.
 

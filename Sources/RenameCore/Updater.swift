@@ -437,9 +437,10 @@ public enum UpdateHandoff {
     public static func waitUntilReady(_ transaction: URL, timeout: TimeInterval = readyTimeout, isRunning: () -> Bool) async throws {
         let end = Date().addingTimeInterval(timeout)
         while true {
-            // Sampled first, so files written just before the helper exited are still seen.
+            // Sampled first, so a reason written just before the helper exited is still seen.
             let running = isRunning()
-            if !UpdateTransactions.isMissing(transaction.appendingPathComponent(readyFile)) { return }
+            // A helper that died after `ready` cannot replace or reopen the app, so the app must not quit for it.
+            if running, !UpdateTransactions.isMissing(transaction.appendingPathComponent(readyFile)) { return }
             if let reason = try? String(contentsOf: transaction.appendingPathComponent(failureFile), encoding: .utf8), !reason.isEmpty { throw RenameError(reason) }
             guard running else { throw RenameError("The update helper stopped before it could check this app. Nothing was changed. Try again.") }
             guard Date() < end else { throw RenameError("The update helper took too long to start. Nothing was changed. Try again.") }

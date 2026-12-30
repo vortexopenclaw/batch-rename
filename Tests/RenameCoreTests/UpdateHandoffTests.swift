@@ -92,6 +92,16 @@ final class UpdateHandoffTests: ScratchTestCase {
         let hung = await wait(transaction, try helper("sleep 30", transaction), timeout: 0.5)
         XCTAssertEqual(hung.message, "The update helper took too long to start. Nothing was changed. Try again.")
     }
+    /// `ready` lets the app quit, but only a live helper can replace and reopen it. The helper never
+    /// exits on its own between `ready` and the app quitting, so an exit there is a crash.
+    func testAppDoesNotQuitForAHelperThatDiedAfterReady() async throws {
+        let (_, transaction) = try fixture()
+        let process = try helper("echo token > \"$1/ready\"; kill -KILL $$", transaction)
+        process.waitUntilExit()
+        let result = await wait(transaction, process)
+        XCTAssertEqual(result.message, "The update helper stopped before it could check this app. Nothing was changed. Try again.")
+        XCTAssertLessThan(result.seconds, 10)
+    }
     /// Exactly one of the two processes shows the alert.
     func testOnlyOneProcessReportsAFailure() throws {
         let (original, transaction) = try fixture(), app = "/Applications/Batch Rename.app/Contents/MacOS/BatchRename"
