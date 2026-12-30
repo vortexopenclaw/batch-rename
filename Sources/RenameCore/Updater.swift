@@ -108,12 +108,19 @@ public enum UpdateProcesses {
                 if path == executable { return .running }
             } else if mightBeBatchRename(pid) { finding = .uncertain }
         }
-        if registered.contains(where: { !allowed.contains($0) }) { return .running }
+        // LaunchServices can still list an app that has already exited.
+        if registered.contains(where: { !allowed.contains($0) && !hasExited($0) }) { return .running }
         return finding
     }
     public static func path(of pid: pid_t) -> String? {
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
+    }
+    /// True only when the kernel confirms the exit. Uncertainty counts as still running.
+    public static func hasExited(_ pid: pid_t) -> Bool {
+        if kill(pid, 0) != 0 && errno == ESRCH { return true }
+        if case .gone = kernel(pid) { return true }
+        return false
     }
     enum Kernel { case gone, process(kinfo_proc), unknown }
     /// A zombie counts as gone: it has exited and only its exit status remains.

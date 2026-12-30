@@ -73,6 +73,15 @@ final class UpdateProcessTests: ScratchTestCase {
         XCTAssertFalse(hasPath(pid))
         XCTAssertNoThrow(try check(original.bundle))
     }
+    /// NSWorkspace can list the app that just quit for a moment after it is gone.
+    func testExitedRegisteredInstanceDoesNotBlock() throws {
+        let original = try app("Batch Rename"), pid = try spawn(original.executable)
+        makeZombie(pid)
+        XCTAssertNoThrow(try check(original.bundle, registered: [pid]), "exited but not yet reaped")
+        end(pid)
+        XCTAssertEqual(kill(pid, 0), -1); XCTAssertEqual(errno, ESRCH)
+        XCTAssertNoThrow(try check(original.bundle, registered: [pid]), "gone")
+    }
     func testUnrelatedProgramWithDeletedBinaryDoesNotBlock() throws {
         let original = try app("Batch Rename"), other = try app("Other", executable: "Other"), pid = try spawn(other.executable)
         defer { end(pid) }
