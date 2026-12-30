@@ -51,6 +51,10 @@ struct Row: Identifiable {
     /// The name the current operation produces, ignoring any manual edit.
     var automatic = ""
     var done = false
+    /// Position in the scan, restored when numbering is turned off.
+    var added = 0
+    /// 1-based position used for the last preview's sequence number.
+    var number: Int?
     /// Name-level problem from the operation (for example missing find text).
     var error: String?
     /// Filesystem problem from the planner, valid while `proposed == problemName`.
@@ -93,7 +97,7 @@ struct Row: Identifiable {
     // MARK: Settings
 
     @Published var operation = RenameOperation() {
-        didSet { guard operation != oldValue else { return }; resetNotes(); preview() }
+        didSet { guard operation != oldValue else { return }; usedNumbers = []; resetNotes(); preview() }
     }
     @Published var files = true { didSet { if files != oldValue { resetNotes(); rebuild() } } }
     @Published var folders = false { didSet { if folders != oldValue { resetNotes(); rebuild() } } }
@@ -109,6 +113,20 @@ struct Row: Identifiable {
     @Published private(set) var recentTexts: [String]
     @Published private(set) var presets: [Preset]
     private let store: SettingsStore
+
+    /// The order rows are numbered and shown in. Only the numbering action uses it.
+    @Published var listOrder = ListOrder.created {
+        didSet {
+            guard listOrder != oldValue else { return }
+            if listOrder == .manual && !movingRows { rankManually(visibleRows) }
+            resetNotes(); preview()
+        }
+    }
+    private var manualRank: [String: Int] = [:]
+    private var movingRows = false
+    /// Positions already used by rows completed with the current settings. Rows left after a
+    /// cancelled batch, or added later, take the free ones instead of starting over.
+    private var usedNumbers = Set<Int>()
 
     // MARK: Operation state
 
@@ -150,7 +168,7 @@ struct Row: Identifiable {
     var pendingCount: Int { validatedGeneration == generation ? plan.count : proposalCount }
     var renameTitle: String { ModelText.renameTitle(pendingCount) }
     var headerSummary: String { ModelText.header(visible: visibleRows.count, total: rows.count) }
-    var hasSequenceToken: Bool { operation.text.range(of: #"\{#{1,4}\}"#, options: .regularExpression) != nil }
+    var hasSequenceToken: Bool { operation.hasSequenceToken }
 
     // Internal deterministic test seams. Both run on the worker queue.
     var beforeMoveForTesting: ((PlanItem) throws -> Void)?
@@ -261,6 +279,7 @@ struct Row: Identifiable {
         guard state == .idle else { return }
         rows = []; selection = []; excluded = []; inventory.roots = []
         overrides = [:]; editOrder = [:]; keepAutomatic = []; disabledTypes = []; scanIssues = []; scanNotes = []
+        manualRank = [:]; usedNumbers = []
         plan = []; proposalCount = 0
         generation += 1; validatedGeneration = generation
         notes = []; outcome = ModelText.clearedList
@@ -268,6 +287,37 @@ struct Row: Identifiable {
         message = engineFailure ?? ModelText.clearedList
     }
     private func resetNotes() { notes = []; outcome = nil }
+
+    // MARK: Numbering order
+
+    var canReorder: Bool { state == .idle && !inlineEditing && operation.action == .number }
+    private func rankManually(_ rows: [Row]) {
+        manualRank = Dictionary(rows.filter { !$0.done }.enumerated().map { (key($1.entry), $0) }, uniquingKeysWith: { first, _ in first })
+    }
+    /// Moves pending rows in front of the visible row at `index` and switches to manual order.
+    @discardableResult func moveRows(_ ids: Set<UUID>, before index: Int) -> Bool {
+        let visible = visibleRows
+        let moving = visible.filter { ids.contains($0.id) && !$0.done }
+        guard canReorder, !moving.isEmpty else { return false }
+        let moved = Set(moving.map(\.id)), split = min(max(index, 0), visible.count)
+        rankManually(visible[..<split].filter { !moved.contains($0.id) } + moving + visible[split...].filter { !moved.contains($0.id) })
+        if listOrder == .manual { resetNotes(); preview() } else { movingRows = true; listOrder = .manual; movingRows = false }
+        return true
+    }
+    /// Sorts pending rows among themselves; completed rows keep their places.
+    private func ordered(_ rows: [Row]) -> [Row] {
+        let slots = rows.indices.filter { !rows[$0].done }
+        var pending = slots.map { rows[$0] }
+        if operation.action != .number { pending.sort { $0.added < $1.added } }
+        else if listOrder == .manual {
+            // Rows added after the last drag go last, in the order they were added.
+            let ranked = pending.map { (rank: manualRank[key($0.entry)] ?? Int.max, row: $0) }
+            pending = ranked.sorted { ($0.rank, $0.row.added) < ($1.rank, $1.row.added) }.map(\.row)
+        } else { pending.sort { listOrder.precedes($0.entry, $1.entry) } }
+        var result = rows
+        for (slot, row) in zip(slots, pending) { result[slot] = row }
+        return result
+    }
 
     // MARK: Type filter
 
@@ -459,9 +509,11 @@ struct Row: Identifiable {
         let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
         let previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
-        rows = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
+        var scanned = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
             Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.name, proposed: $0.name, automatic: $0.name, done: frozen.contains(key($0)))
         }
+        for i in scanned.indices { scanned[i].added = i }
+        rows = scanned
         selection.formIntersection(Set(rows.map(\.id)))
         scanIssues = report.missingRoots.map { String(localized: "No longer exists: \($0)") } + report.issues
         scanNotes = []
@@ -484,10 +536,11 @@ struct Row: Identifiable {
             return
         }
         let visible = Set(visibleRows.map(\.id))
-        var updated = rows, proposals: [Proposal] = [], index = 0
+        var updated = ordered(rows), proposals: [Proposal] = [], index = 0
         var automatics: [Int: NamePreview] = [:]
         for i in updated.indices where !updated[i].done && visible.contains(updated[i].id) {
-            index += 1
+            repeat { index += 1 } while operation.action == .number && usedNumbers.contains(index)
+            updated[i].number = index
             let entry = updated[i].entry
             let context = TokenContext(index: index, modified: entry.modified)
             do { automatics[i] = try operation.preview(updated[i].original, folder: entry.identity.folder, context: context); updated[i].error = nil }
@@ -615,6 +668,7 @@ struct Row: Identifiable {
         var updated = remapped.rows
         let changed = remapped.changed, oldKeys = remapped.oldKeys
         for i in updated.indices where changed.contains(updated[i].id) {
+            if let number = updated[i].number { usedNumbers.insert(number) }
             updated[i].done = true; updated[i].proposed = updated[i].entry.name; updated[i].manual = false
             updated[i].problem = nil; updated[i].problemName = nil
         }
@@ -665,6 +719,7 @@ struct Row: Identifiable {
         // Undo runs newest step first; replay that order to map rows back.
         let (updated, _, _) = remapPaths(undone.reversed(), reverse: true)
         rows = updated
+        usedNumbers = []
         for step in undone.reversed() { moveCompleted(from: step.destination, to: step.source, identity: nil) }
         refreshFrozen()
         state = .idle

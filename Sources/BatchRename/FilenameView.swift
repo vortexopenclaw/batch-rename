@@ -101,8 +101,8 @@ final class FilenameCell: NSTableCellView {
             lo = offsets.lastIndex(where: { $0 <= target.location }) ?? 0
             if action == .prepend { lo = 0 }
             if let manualStart { lo = min(max(0, manualStart), count - 1) }
-            if action == .append && manualStart == nil {
-                // Keep the end (the appended text); reveal as much of the start as fits.
+            if (action == .append || action == .number) && manualStart == nil {
+                // Keep the end (the appended text or number); reveal as much of the start as fits.
                 lo = first(0...count) { fits($0, count) } ?? count
             } else {
                 // Keep the start of the change; extend right, then left, as far as fits.
@@ -200,6 +200,10 @@ struct PreviewTable: NSViewRepresentable {
         table.rowHeight = 25; table.intercellSpacing = NSSize(width: 8, height: 0)
         table.usesAutomaticRowHeights = false; table.allowsMultipleSelection = true
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        // Rows drag only within this table; file drops still reach the window.
+        table.registerForDraggedTypes([Coordinator.rowType])
+        table.setDraggingSourceOperationMask(.move, forLocal: true)
+        table.setDraggingSourceOperationMask([], forLocal: false)
         for title in [String(localized: "Current Name"), String(localized: "New Name")] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(title))
             column.title = title; column.width = 320; column.minWidth = 40
@@ -331,6 +335,26 @@ struct PreviewTable: NSViewRepresentable {
             return false
         }
         func controlTextDidEndEditing(_ obj: Notification) { endEditing(commit: true) }
+
+        // MARK: Reordering
+
+        static let rowType = NSPasteboard.PasteboardType("com.vortexradar.batchrename.row")
+        func tableView(_ tableView: NSTableView, pasteboardWriterForRow index: Int) -> NSPasteboardWriting? {
+            let rows = model.visibleRows
+            guard model.canReorder, index < rows.count, !rows[index].done else { return nil }
+            let item = NSPasteboardItem()
+            item.setString(rows[index].id.uuidString, forType: Self.rowType)
+            return item
+        }
+        func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
+            guard model.canReorder, info.draggingSource as? NSTableView === tableView else { return [] }
+            if operation == .on { tableView.setDropRow(row, dropOperation: .above) }
+            return .move
+        }
+        func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+            let ids = (info.draggingPasteboard.pasteboardItems ?? []).compactMap { $0.string(forType: Self.rowType).flatMap(UUID.init) }
+            return model.moveRows(Set(ids), before: row)
+        }
 
         // MARK: Data source
 

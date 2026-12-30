@@ -6,7 +6,7 @@ public struct RenameError: LocalizedError {
     public init(_ message: String) { self.message = message }
     public var errorDescription: String? { message }
 }
-public enum Action: String, CaseIterable, Codable { case append = "Add text to end", prepend = "Add text to beginning", replace = "Find & replace" }
+public enum Action: String, CaseIterable, Codable { case append = "Add text to end", prepend = "Add text to beginning", replace = "Find & replace", number = "Rename and number" }
 public enum Scope: String, CaseIterable, Codable { case base = "Base name", ext = "Extension", full = "Full filename" }
 public enum Occurrences: String, CaseIterable { case all = "All occurrences", first = "First occurrence" }
 public struct NamePreview {
@@ -44,7 +44,20 @@ public struct RenameOperation: Equatable {
     public var occurrences: Occurrences = .all
     /// Value of `{#}` for the first item.
     public var sequenceStart = 1
+    /// Minimum digits of the number the `number` action adds.
+    public var sequencePadding = 1
     public init() {}
+    /// `text` places the number itself, for example `Photo {##} final`.
+    public var hasSequenceToken: Bool { text.range(of: #"\{#{1,4}\}"#, options: .regularExpression) != nil }
+    /// The whole new base name for the `number` action. Without a sequence token the number
+    /// goes last, after a space unless the text already ends with a separator.
+    private func numberedText(_ context: TokenContext) -> String {
+        guard !hasSequenceToken, let last = text.last else { return expandedText(context) }
+        var copy = self
+        let separated = last.isWhitespace || "_-.([{#~+=".contains(last)
+        copy.text += (separated ? "" : " ") + "{" + String(repeating: "#", count: min(max(sequencePadding, 1), 4)) + "}"
+        return copy.expandedText(context)
+    }
     public func name(_ original: String, folder: Bool = false, context: TokenContext = TokenContext()) throws -> String {
         try preview(original, folder: folder, context: context).name
     }
@@ -83,6 +96,8 @@ public struct RenameOperation: Equatable {
     }
     /// Produces the proposed name. Filesystem-dependent validation lives in `Planner`.
     public func preview(_ original: String, folder: Bool = false, context: TokenContext = TokenContext()) throws -> NamePreview {
+        // Numbering always replaces the base name and never touches the extension.
+        let scope = action == .number ? Scope.base : self.scope
         // Folders have no extension: extension scope leaves them unchanged.
         if folder && scope == .ext { return NamePreview(name: original) }
         let text = expandedText(context)
@@ -131,6 +146,13 @@ public struct RenameOperation: Equatable {
             }
             transformed += original[cursor..<target.upperBound]
             result.deletion = !result.sourceMatches.isEmpty && text.isEmpty
+        case .number:
+            guard !self.text.trimmingCharacters(in: .whitespaces).isEmpty else { throw RenameError("Enter a name to put before the number.") }
+            transformed = numberedText(context)
+            if transformed != value {
+                result.sourceMatches = [NSRange(location: 0, length: value.utf16.count)]
+                result.replacements = [NSRange(location: 0, length: transformed.utf16.count)]
+            }
         }
         if !folder, scope == .ext {
             if transformed.isEmpty && prefix.hasSuffix(".") { prefix.removeLast() }

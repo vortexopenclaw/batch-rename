@@ -96,6 +96,43 @@ extension Action {
         case .append: return String(localized: "Add text to end")
         case .prepend: return String(localized: "Add text to beginning")
         case .replace: return String(localized: "Find & replace")
+        case .number: return String(localized: "Rename and number")
+        }
+    }
+}
+/// The order the `number` action counts in, which is also the order the list shows.
+enum ListOrder: String, CaseIterable {
+    case created, createdNewest, modified, modifiedNewest, name, nameReversed, manual
+    var label: String {
+        switch self {
+        case .created: return String(localized: "Date created, oldest first")
+        case .createdNewest: return String(localized: "Date created, newest first")
+        case .modified: return String(localized: "Date modified, oldest first")
+        case .modifiedNewest: return String(localized: "Date modified, newest first")
+        case .name: return String(localized: "Name, A to Z")
+        case .nameReversed: return String(localized: "Name, Z to A")
+        case .manual: return String(localized: "My order (drag rows)")
+        }
+    }
+    /// Ties fall back to Finder-style name order (2 before 10), then the path, so numbering is repeatable.
+    func precedes(_ a: Entry, _ b: Entry) -> Bool {
+        func byName(_ x: Entry, _ y: Entry) -> Bool {
+            let order = x.name.localizedStandardCompare(y.name)
+            return order == .orderedSame ? x.path < y.path : order == .orderedAscending
+        }
+        func byDate(_ x: (Int64, Int64), _ y: (Int64, Int64), newest: Bool) -> Bool {
+            x == y ? byName(a, b) : newest ? x > y : x < y
+        }
+        func modified(_ e: Entry) -> (Int64, Int64) {
+            // Identity leaves out folder dates.
+            let seconds = e.modified?.timeIntervalSince1970 ?? 0
+            return e.identity.folder ? (Int64(seconds.rounded(.down)), 0) : (e.identity.modified, e.identity.modifiedNanos)
+        }
+        switch self {
+        case .created, .createdNewest: return byDate((a.identity.birth, a.identity.nanos), (b.identity.birth, b.identity.nanos), newest: self == .createdNewest)
+        case .modified, .modifiedNewest: return byDate(modified(a), modified(b), newest: self == .modifiedNewest)
+        case .nameReversed: return byName(b, a)
+        case .name, .manual: return byName(a, b)
         }
     }
 }

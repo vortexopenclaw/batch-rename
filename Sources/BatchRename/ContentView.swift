@@ -95,7 +95,7 @@ private struct Sidebar: View {
                         Toggle("Skip if already ends with this text", isOn: $model.operation.skipExistingSuffix)
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Text(model.operation.action == .replace ? "Replace with" : "Description / text").font(.headline)
+                        Text(model.operation.action == .replace ? "Replace with" : model.operation.action == .number ? "New name" : "Description / text").font(.headline)
                         HStack(spacing: 6) {
                             TextField("Enter text", text: $model.operation.text)
                             Button { model.operation.text = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -103,23 +103,35 @@ private struct Sidebar: View {
                             InsertMenu(model: model)
                             PresetsMenu(model: model)
                         }
-                        if model.hasSequenceToken {
+                        if model.hasSequenceToken || model.operation.action == .number {
                             HStack(spacing: 6) {
                                 Text("Start at")
                                 TextField("Start at", value: Binding(get: { model.operation.sequenceStart },
                                                                      set: { model.operation.sequenceStart = Preset.clampedStart($0) }), format: .number)
                                     .labelsHidden().monospacedDigit().frame(width: 72)
+                                if model.operation.action == .number && !model.hasSequenceToken {
+                                    Picker("Digits", selection: $model.operation.sequencePadding) {
+                                        ForEach(1...4, id: \.self) { Text(verbatim: String(repeating: "0", count: $0 - 1) + "1").tag($0) }
+                                    }.fixedSize().padding(.leading, 12)
+                                        .help("Adds leading zeros, so 1 becomes 01")
+                                }
                             }
                         }
                     }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Change").font(.headline)
-                        Picker("Change", selection: $model.operation.scope) {
-                            ForEach([Scope.full, .base, .ext], id: \.self) { scope in
-                                Text(scope.label).tag(scope)
-                            }
-                        }.pickerStyle(.radioGroup).labelsHidden()
-                        .help("Final extension only. Folders use their whole name.")
+                    if model.operation.action == .number {
+                        Picker("Number by", selection: $model.listOrder) { ForEach(ListOrder.allCases, id: \.self) { Text($0.label).tag($0) } }
+                            .help("Drag rows in the preview to set your own order")
+                    }
+                    if model.operation.action != .number {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Change").font(.headline)
+                            Picker("Change", selection: $model.operation.scope) {
+                                ForEach([Scope.full, .base, .ext], id: \.self) { scope in
+                                    Text(scope.label).tag(scope)
+                                }
+                            }.pickerStyle(.radioGroup).labelsHidden()
+                            .help("Final extension only. Folders use their whole name.")
+                        }
                     }
                 }
                 .toggleStyle(.checkbox)

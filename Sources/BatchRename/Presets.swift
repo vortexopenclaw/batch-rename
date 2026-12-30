@@ -13,6 +13,8 @@ struct Preset: Codable, Equatable, Identifiable {
     var occurrences: String
     var skipExistingSuffix: Bool
     var sequenceStart: Int
+    /// Absent in presets saved before 0.1.5.
+    var sequencePadding: Int?
     var id: String { name }
     static let sequenceRange = 0...999_999
     static func clampedStart(_ value: Int) -> Int { min(max(value, sequenceRange.lowerBound), sequenceRange.upperBound) }
@@ -21,12 +23,14 @@ struct Preset: Codable, Equatable, Identifiable {
         action = operation.action; scope = operation.scope; text = operation.text; search = operation.search
         ignoreCase = operation.ignoreCase; occurrences = operation.occurrences.rawValue
         skipExistingSuffix = operation.skipExistingSuffix; sequenceStart = operation.sequenceStart
+        sequencePadding = operation.sequencePadding
     }
     var operation: RenameOperation {
         var op = RenameOperation()
         op.action = action; op.scope = scope; op.text = text; op.search = search
         op.ignoreCase = ignoreCase; op.occurrences = Occurrences(rawValue: occurrences) ?? .all
         op.skipExistingSuffix = skipExistingSuffix; op.sequenceStart = Self.clampedStart(sequenceStart)
+        op.sequencePadding = min(max(sequencePadding ?? 1, 1), 4)
         return op
     }
 }
