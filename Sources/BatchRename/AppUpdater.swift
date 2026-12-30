@@ -136,28 +136,10 @@ struct InstallPlan: Codable {
             try JSONSerialization.data(withJSONObject: report, options: .sortedKeys).write(to: target, options: .atomic)
         } catch { fputs("Fixture report failed (\(phase)): \(error)\n", stderr) }
     }
+    /// LaunchServices omits direct executable launches, so the kernel's process list is checked too.
     nonisolated static func requireOnlyInstance(_ original: URL, allowed: Set<pid_t>) throws {
-        // LaunchServices omits direct executable launches. Inspect same-user processes too,
-        // and fail closed when process visibility is incomplete.
-        let bytes = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), nil, 0)
-        guard bytes > 0 else { throw RenameError("Cannot inspect running app instances. Original retained.") }
-        var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.size + 128)
-        let capacity = pids.count * MemoryLayout<pid_t>.size
-        let used = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0.baseAddress, Int32(capacity)) }
-        guard used > 0, used < capacity else { throw RenameError("Running process list is uncertain. Original retained.") }
-        let executable = original.appendingPathComponent("Contents/MacOS/BatchRename").path
-        for pid in pids.prefix(Int(used) / MemoryLayout<pid_t>.size) where pid > 0 && !allowed.contains(pid) {
-            var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-            let result = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-            if result <= 0 {
-                if kill(pid, 0) != 0 && errno == ESRCH { continue }
-                throw RenameError("Cannot verify all running processes. Quit other instances and retry. Original retained.")
-            }
-            guard String(cString: buffer) != executable else { throw RenameError("Another instance of this app is running. Quit all instances and retry. Original retained.") }
-        }
-        for app in NSWorkspace.shared.runningApplications where app.bundleURL?.standardizedFileURL == original.standardizedFileURL {
-            guard allowed.contains(app.processIdentifier) else { throw RenameError("Another instance of this app is running. Quit all instances and retry. Original retained.") }
-        }
+        let registered = NSWorkspace.shared.runningApplications.filter { $0.bundleURL?.standardizedFileURL == original.standardizedFileURL }.map(\.processIdentifier)
+        try UpdateProcesses.requireOnlyInstance(original, allowed: allowed, registered: registered)
     }
     nonisolated static func install(_ path: String) throws {
         let plan = try JSONDecoder().decode(InstallPlan.self, from: Data(contentsOf: URL(fileURLWithPath: path)))

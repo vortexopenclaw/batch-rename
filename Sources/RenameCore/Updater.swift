@@ -83,6 +83,58 @@ extension UpdateFetcher {
     }
 }
 
+/// Finds other running copies of the app. Fails closed when a copy might be running.
+public enum UpdateProcesses {
+    public enum Finding { case none, running, uncertain }
+    public static func requireOnlyInstance(_ original: URL, allowed: Set<pid_t>, registered: [pid_t]) throws {
+        switch otherInstance(of: original, allowed: allowed, registered: registered) {
+        case .none: return
+        case .running: throw RenameError("Another instance of this app is running. Quit all instances and retry. Original retained.")
+        case .uncertain: throw RenameError("Cannot verify all running processes. Quit other instances and retry. Original retained.")
+        }
+    }
+    /// `registered` holds the LaunchServices process IDs for `original`.
+    public static func otherInstance(of original: URL, allowed: Set<pid_t>, registered: [pid_t]) -> Finding {
+        let bytes = proc_listpids(UInt32(PROC_UID_ONLY), getuid(), nil, 0)
+        guard bytes > 0 else { return .uncertain }
+        var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.size + 128)
+        let capacity = pids.count * MemoryLayout<pid_t>.size
+        let used = pids.withUnsafeMutableBytes { proc_listpids(UInt32(PROC_UID_ONLY), getuid(), $0.baseAddress, Int32(capacity)) }
+        guard used > 0, used < capacity else { return .uncertain }
+        let executable = original.appendingPathComponent("Contents/MacOS/BatchRename").path
+        var finding = Finding.none
+        for pid in pids.prefix(Int(used) / MemoryLayout<pid_t>.size) where pid > 0 && !allowed.contains(pid) {
+            if let path = path(of: pid) {
+                if path == executable { return .running }
+            } else if mightBeBatchRename(pid) { finding = .uncertain }
+        }
+        if registered.contains(where: { !allowed.contains($0) }) { return .running }
+        return finding
+    }
+    public static func path(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
+    }
+    enum Kernel { case gone, process(kinfo_proc), unknown }
+    /// A zombie counts as gone: it has exited and only its exit status remains.
+    static func kernel(_ pid: pid_t) -> Kernel {
+        var info = kinfo_proc(), size = MemoryLayout<kinfo_proc>.stride, name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        guard sysctl(&name, u_int(name.count), &info, &size, nil, 0) == 0 else { return .unknown }
+        return size == 0 || Int32(info.kp_proc.p_stat) == SZOMB ? .gone : .process(info)
+    }
+    /// For a process without a readable path, such as one whose binary was deleted.
+    /// `p_comm` is the executed file name, so other programs can be ruled out.
+    private static func mightBeBatchRename(_ pid: pid_t) -> Bool {
+        switch kernel(pid) {
+        case .gone: return false
+        case .unknown: return true
+        case .process(let info):
+            let name = withUnsafeBytes(of: info.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            return name.isEmpty || name == "BatchRename"
+        }
+    }
+}
+
 /// Hidden `.batch-rename-update-UUID` directories beside the app.
 public enum UpdateTransactions {
     public static let prefix = ".batch-rename-update-"
