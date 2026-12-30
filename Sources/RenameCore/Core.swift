@@ -372,7 +372,7 @@ public struct PlanResult: Sendable {
     public init(items: [PlanItem], problems: [String: String]) { self.items = items; self.problems = problems }
 }
 public enum Planner {
-    private struct Folder { let nameMax: Int; let fat: Bool; let exclusive: Bool; var names: Set<[UInt8]>? }
+    private struct Folder { let nameMax: Int; let fat: Bool; let hfs: Bool; let exclusive: Bool; var names: Set<[UInt8]>? }
     private static func folder(_ path: String, _ cache: inout [String: Folder]) -> Folder {
         if let cached = cache[path] { return cached }
         let max = pathconf(path, _PC_NAME_MAX)
@@ -382,9 +382,15 @@ public enum Planner {
         }
         // Same capability test as Engine.apply's preflight, so planning and execution agree.
         let exclusive = (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsExclusiveRenamingKey]).volumeSupportsExclusiveRenaming) == true
-        let folder = Folder(nameMax: max > 0 ? max : 255, fat: type == "msdos" || type == "exfat", exclusive: exclusive, names: nil)
+        let folder = Folder(nameMax: max > 0 ? max : 255, fat: type == "msdos" || type == "exfat", hfs: type == "hfs", exclusive: exclusive, names: nil)
         cache[path] = folder
         return folder
+    }
+    /// HFS+ stores accented letters decomposed, which counts against its limit.
+    private static func decomposedLength(_ name: String) -> Int {
+        var buffer = [CChar](repeating: 0, count: CFStringGetMaximumSizeOfFileSystemRepresentation(name as CFString))
+        guard CFStringGetFileSystemRepresentation(name as CFString, &buffer, buffer.count) else { return name.decomposedStringWithCanonicalMapping.utf16.count }
+        return String(cString: buffer).utf16.count
     }
     static let emptyFileProblem = "Empty files can't be renamed safely on this disk."
     /// FAT/exFAT derive an empty file's inode from its directory entry, so it changes on
@@ -411,7 +417,10 @@ public enum Planner {
             if problem == nil { problem = RenameOperation.nameProblem(name, original: e.name) }
             if problem == nil, name.hasPrefix("."), !e.name.hasPrefix(".") { problem = "Would hide this item (name would start with a period)" }
             if problem == nil, facts.fat { problem = fatProblem(name) }
-            if problem == nil, name.utf16.count > facts.nameMax { problem = "Name is too long (\(name.utf16.count) of \(facts.nameMax) characters)." }
+            if problem == nil {
+                let length = facts.hfs ? decomposedLength(name) : name.utf16.count
+                if length > facts.nameMax { problem = "Name is too long (\(length) of \(facts.nameMax) characters)." }
+            }
             if problem == nil, (parent as NSString).appendingPathComponent(name).utf8.count >= Int(PATH_MAX) { problem = "Path is too long." }
             if let problem { problems[e.path] = problem; continue }
             // Conservative alias rejection catches equivalent planned names even on case-sensitive disks.
@@ -573,6 +582,46 @@ public struct BatchSummary: Identifiable {
     /// Any rename in the batch is still in effect.
     public let applied: Bool
 }
+/// Completed entries by path component, so a folder rename moves its contents in one operation.
+private final class PathTree {
+    typealias Value = (identity: Identity, volume: String?)
+    final class Node { var children: [Substring: Node] = [:]; var value: Value? }
+    private let root = Node()
+    func node(_ path: String) -> Node? {
+        var node = root
+        for part in path.split(separator: "/") { guard let next = node.children[part] else { return nil }; node = next }
+        return node
+    }
+    func create(_ path: String) -> Node {
+        var node = root
+        for part in path.split(separator: "/") {
+            if let next = node.children[part] { node = next } else { let next = Node(); node.children[part] = next; node = next }
+        }
+        return node
+    }
+    func move(_ source: String, to destination: String) {
+        guard let moved = node(source) else { return }
+        moved.value = nil
+        let children = moved.children
+        moved.children = [:]
+        merge(children, into: create(destination))
+    }
+    private func merge(_ children: [Substring: Node], into target: Node) {
+        for (name, child) in children {
+            guard let existing = target.children[name] else { target.children[name] = child; continue }
+            if let value = child.value { existing.value = value }
+            merge(child.children, into: existing)
+        }
+    }
+    func values() -> [String: Value] {
+        var result: [String: Value] = [:], pending: [(path: String, node: Node)] = [("", root)]
+        while let (path, node) = pending.popLast() {
+            if let value = node.value { result[path] = value }
+            for (name, child) in node.children { pending.append((path + "/" + name, child)) }
+        }
+        return result
+    }
+}
 public final class Engine {
     public static let maxBatches = 50
     static let temporaryPrefix = ".batch-rename-"
@@ -596,16 +645,13 @@ public final class Engine {
     public var steps: [Step] { journal.steps }
     /// Paths of renames in effect. Identities carry the device number their volume has now.
     public var completedPaths: [String: Identity] {
-        var paths: [String: (identity: Identity, volume: String?)] = [:]
+        let tree = PathTree()
         for step in journal.steps where step.applied {
-            if step.identity.folder {
-                let prefix = step.source + "/"
-                let moved = paths.filter { $0.key.hasPrefix(prefix) }
-                for (path, id) in moved { paths[path] = nil; paths[step.destination + path.dropFirst(step.source.count)] = id }
-            }
-            paths[step.source] = nil
-            paths[step.destination] = (step.identity, step.volume)
+            // Completed items inside a renamed folder move along with it.
+            if step.identity.folder { tree.move(step.source, to: step.destination) } else { tree.node(step.source)?.value = nil }
+            tree.create(step.destination).value = (step.identity, step.volume)
         }
+        let paths = tree.values()
         // One lookup per volume: any folder of a completed path that is on it tells its device.
         var devices: [String: Int32] = [:], volumes: [Int32: String] = [:], looked = Set<String>()
         for (path, item) in paths {
@@ -775,7 +821,7 @@ public final class Engine {
         // being rolled back; marking a step that was not being undone resolves to no change.
         let applied = journal.steps.indices.filter { journal.steps[$0].applied }
         let named = applied.filter { journal.steps[$0].reserved != nil }
-        for i in named.isEmpty ? Array(applied.suffix(1)) + applied.filter(isStrandedHop) : named { journal.steps[i].undoing = true }
+        for i in named.isEmpty ? Array(applied.suffix(1)) + strandedHops() : named { journal.steps[i].undoing = true }
         return true
     }
     /// Durably appends one record (fsync), then applies it in memory.
@@ -830,7 +876,7 @@ public final class Engine {
             if step.abandoned == true && !launching { abandoned.insert(step.batch) }
         }
         // Never drop a batch whose case hop is still stranded at a temporary name.
-        let stranded = journal.steps.indices.filter(isStrandedHop).map { journal.steps[$0].batch }
+        let stranded = strandedHops().map { journal.steps[$0].batch }
         let keep = Set(order.filter { live[$0]! }.suffix(Self.maxBatches)).union(stranded).union(abandoned)
         guard keep.count < order.count else { return }
         journal.steps.removeAll { !keep.contains($0.batch) }
@@ -887,7 +933,7 @@ public final class Engine {
         for i in journal.steps.indices where journal.steps[i].unresolved { try resolve(i) }
         // A first case-change hop without its completed follow-up returns to the original name.
         // A failure keeps the hop in history so the next attempt or Undo can retry it.
-        for i in journal.steps.indices where isStrandedHop(i) { recoverHop(i) }
+        for i in strandedHops() { recoverHop(i) }
     }
     /// Ends a public call. A check that failed for a moment may already be possible now.
     private func finish() {
@@ -915,11 +961,14 @@ public final class Engine {
         default: return // Moved or deleted by someone else: never guess.
         }
     }
-    private func isStrandedHop(_ i: Int) -> Bool {
-        let s = journal.steps[i]
-        guard s.applied && Self.isTemporary(s.destination) else { return false }
+    /// First hops of a case change whose item is still at the temporary name.
+    private func strandedHops() -> [Int] {
         // An unresolved follow-up may have moved the item on.
-        return !journal.steps.contains(where: { $0.batch == s.batch && $0.source == s.destination && !$0.finished })
+        let continued = Set(journal.steps.lazy.filter { !$0.finished && Self.isTemporary($0.source) }.map(\.source))
+        return journal.steps.indices.filter { i in
+            let s = journal.steps[i]
+            return s.applied && Self.isTemporary(s.destination) && !continued.contains(s.destination)
+        }
     }
     /// FAT and exFAT invent a new inode for an empty file at every mount. The journaled name,
     /// emptiness, and creation and modification times still identify the one made here.
@@ -1136,7 +1185,7 @@ public final class Engine {
                 do { try execute(temporary, item.destination, hop.identity, item.entry.parent, batch, date) }
                 catch {
                     // Never strand the item under the temporary name.
-                    if let i = positions[hop.id], isStrandedHop(i) { recoverHop(i) }
+                    if let i = positions[hop.id], strandedHops().contains(i) { recoverHop(i) }
                     throw error
                 }
             } else { try execute(item.entry.path, item.destination, item.entry.identity, item.entry.parent, batch, date) }
