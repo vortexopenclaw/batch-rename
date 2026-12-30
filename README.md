@@ -1,4 +1,4 @@
-# Batch Rename 0.1.6 (build 7)
+# Batch Rename 0.1.7 (build 8)
 
 A native macOS utility for renaming files and folders locally, with a live preview and durable undo. Requires macOS 14 or later and Apple Silicon.
 

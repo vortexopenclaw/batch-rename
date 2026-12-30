@@ -221,7 +221,8 @@ public struct Identity: Codable, Equatable, Sendable {
     init(_ s: stat) { device = s.st_dev; inode = s.st_ino; birth = Int64(s.st_birthtimespec.tv_sec); nanos = Int64(s.st_birthtimespec.tv_nsec); kind = s.st_mode & UInt16(S_IFMT); size = kind == UInt16(S_IFREG) ? s.st_size : 0; modified = kind == UInt16(S_IFREG) ? Int64(s.st_mtimespec.tv_sec) : 0; modifiedNanos = kind == UInt16(S_IFREG) ? Int64(s.st_mtimespec.tv_nsec) : 0 }
     /// The same entry seen under another device number, which changes when a disk is reinserted.
     func onDevice(_ device: Int32) -> Identity { Identity(self, device: device) }
-    private init(_ i: Identity, device: Int32) { self.device = device; inode = i.inode; birth = i.birth; nanos = i.nanos; kind = i.kind; size = i.size; modified = i.modified; modifiedNanos = i.modifiedNanos }
+    func withInode(_ inode: UInt64) -> Identity { Identity(self, device: device, inode: inode) }
+    private init(_ i: Identity, device: Int32, inode: UInt64? = nil) { self.device = device; self.inode = inode ?? i.inode; birth = i.birth; nanos = i.nanos; kind = i.kind; size = i.size; modified = i.modified; modifiedNanos = i.modifiedNanos }
     public static func read(_ path: String) throws -> Identity {
         var s = stat()
         guard lstat(path, &s) == 0 else { throw RenameError("Cannot inspect \(path): \(errnoText(errno))") }
@@ -230,11 +231,19 @@ public struct Identity: Codable, Equatable, Sendable {
     /// The same item with the same content. File servers can correct a file's modification time
     /// seconds after it was written, so only its size counts there.
     func unchanged(_ other: Identity, network: Bool) -> Bool {
-        network ? sameLocation(other) && size == other.size : self == other
+        sameLocation(other) && size == other.size && (network || (modified == other.modified && modifiedNanos == other.modifiedNanos))
     }
     /// The same directory entry object, ignoring content edits (size and modification time).
     public func sameLocation(_ other: Identity) -> Bool {
-        device == other.device && inode == other.inode && birth == other.birth && nanos == other.nanos && kind == other.kind
+        guard device == other.device, birth == other.birth, nanos == other.nanos, kind == other.kind else { return false }
+        return inode == other.inode || becamePermanent(other)
+    }
+    /// FAT and exFAT number a new file from the top until it is mounted again (macOS 15). Then its
+    /// first block becomes the inode. Only equal content details show that it is the same file.
+    var temporaryInode: Bool { inode > UInt64.max / 2 }
+    private func becamePermanent(_ other: Identity) -> Bool {
+        temporaryInode != other.temporaryInode && kind == UInt16(S_IFREG) && size > 0
+            && size == other.size && modified == other.modified && modifiedNanos == other.modifiedNanos
     }
 }
 public struct Entry: Identifiable, Equatable, Sendable {
@@ -1016,8 +1025,7 @@ public final class Engine {
     private static func isPlaceholder(_ found: Identity, _ placeholder: Identity) -> Bool {
         guard placeholder.size == 0, found.size == 0, !found.link else { return false }
         if found == placeholder { return true }
-        let invented = UInt64.max / 2
-        return found.kind == UInt16(S_IFREG) && found.kind == placeholder.kind && found.device == placeholder.device && found.inode > invented && placeholder.inode > invented
+        return found.kind == UInt16(S_IFREG) && found.kind == placeholder.kind && found.device == placeholder.device && found.temporaryInode && placeholder.temporaryInode
             && found.birth == placeholder.birth && found.nanos == placeholder.nanos
             && found.modified == placeholder.modified && found.modifiedNanos == placeholder.modifiedNanos
     }
@@ -1277,7 +1285,8 @@ public final class Engine {
         var outcome = ApplyOutcome(renamed: 0, total: total, cancelled: false)
         var skippedHops: [String: Bool] = [:] // Temporary names of reported case changes, and whether the item is missing.
         var movesByItem: [String: [Int]]?
-        let itemKey = { (i: Identity) in "\(i.inode)|\(i.birth)|\(i.nanos)|\(i.kind)" }
+        let itemKey = { (i: Identity) in "\(i.birth)|\(i.nanos)|\(i.kind)" }
+        let canBeSameItem = { (a: Identity, b: Identity) in a.inode == b.inode || a.temporaryInode != b.temporaryInode }
         progress?(0, total)
         for batch in targets {
             // Restore ancestors before children within each batch.
@@ -1299,7 +1308,7 @@ public final class Engine {
                     if isAtSource(step) { try record(.undone(step.id)); failure = nil } // Someone already renamed it back.
                     else {
                         if movesByItem == nil { movesByItem = Dictionary(grouping: journal.steps.indices, by: { itemKey(journal.steps[$0].identity) }) }
-                        if movesByItem![itemKey(step.identity)]!.contains(where: { $0 > i && !journal.steps[$0].finished }) {
+                        if movesByItem![itemKey(step.identity)]!.contains(where: { $0 > i && !journal.steps[$0].finished && canBeSameItem(journal.steps[$0].identity, step.identity) }) {
                             problem = MoveFailure("A later rename of this item was not undone: \(step.destination)")
                         } else { try record(.abandoned(step.id)) }
                         failure = problem

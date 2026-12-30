@@ -28,7 +28,7 @@ final class EngineReinsertTests: VolumeTestCase {
                 if relaunch { e = nil; e = try Engine(journalURL: journal) }
                 let completed = e!.completedPaths
                 XCTAssertEqual(completed.count, 2, fs)
-                for (path, identity) in completed { XCTAssertEqual(identity, try Identity.read(path), "\(fs) \(path)") }
+                for (path, identity) in completed { XCTAssertTrue(try Identity.read(path).sameLocation(identity), "\(fs) \(path)") }
             }
             try e!.undo(); try e!.undo()
             XCTAssertEqual(try names(dcim), ["clip.mp4"], fs); XCTAssertTrue(exists(top), fs); XCTAssertFalse(e!.canUndo, fs)
@@ -59,6 +59,33 @@ final class EngineReinsertTests: VolumeTestCase {
                 e = nil; card.pull()
             }
         }
+    }
+    /// macOS 15 gives a file just copied to a card a temporary inode, replaced at the next mount.
+    func testFreshCopyKeepsItsRecordWhenItsTemporaryInodeIsReplaced() throws {
+        let temporary = UInt64.max - 1
+        for fs in ["ExFAT", "MS-DOS"] {
+            let card = try disk(fs, "fresh"), paths = try ["undo", "pending", "edited"].map { try file($0, in: card.mount) }
+            var steps = try paths.map { try step($0, done: true) }
+            for i in steps.indices { steps[i].identity = steps[i].identity.withInode(temporary - UInt64(i)); try move(steps[i].source, steps[i].destination) }
+            steps[1].done = false
+            try append(steps[2].destination)
+            try writeJournal(Journal(steps: steps))
+            var e: Engine? = try engine()
+            XCTAssertEqual(e!.steps.filter(\.unresolved).count, 0, fs)
+            XCTAssertEqual(try Identity.read(steps[0].destination).sameLocation(steps[0].identity), true, fs)
+            for _ in 0..<3 { _ = try? e!.undo(through: e!.history.last!.id) }
+            XCTAssertTrue(exists(paths[0]), fs); XCTAssertTrue(exists(paths[1]), fs)
+            XCTAssertFalse(exists(paths[2]), "\(fs): other content is never taken for the recorded file")
+            e = nil; card.pull()
+        }
+    }
+    func testOnlyOneTemporaryInodeWithEqualDetailsMatches() throws {
+        let id = try Identity.read(file("a")), other = try Identity.read(file("b", contents: "other"))
+        let a = id.withInode(.max - 1)
+        XCTAssertTrue(a.sameLocation(id)); XCTAssertTrue(id.sameLocation(a)); XCTAssertTrue(a.unchanged(id, network: false))
+        XCTAssertFalse(a.sameLocation(id.withInode(.max - 2)), "Two temporary inodes in one mount are two files")
+        XCTAssertFalse(id.sameLocation(id.withInode(id.inode + 1)))
+        XCTAssertFalse(a.sameLocation(other))
     }
     func testAnotherVolumeWithTheSameDeviceNumberIsNotTouched() throws {
         // The stored volume differs although path, device, and inode agree: never act on a guess.

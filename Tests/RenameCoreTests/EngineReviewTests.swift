@@ -101,10 +101,15 @@ final class EngineReviewTests: VolumeTestCase {
             let clip = try file("clip.mp4", in: mine.mount), journal = root.appendingPathComponent("c-\(serial)/undo.json")
             var e: Engine? = try Engine(journalURL: journal)
             try e!.apply(Planner.plan([Entry(clip)], operation: operation("X")))
+            let device = mine.device
             mine.pull(); try other.attach()
             XCTAssertThrowsError(try e!.undo(), "serial \(serial)")
             XCTAssertTrue(e!.canUndo, "serial \(serial)")
             other.pull(); try mine.attach()
+            // Without a UUID, a card that returns under another device number is not recognized.
+            guard mine.device == device || e!.steps[0].volume != nil else {
+                XCTAssertThrowsError(try e!.undo()); XCTAssertTrue(exists(clip + "X")); e = nil; mine.pull(); continue
+            }
             if e!.canUndo { try e!.undo() }
             XCTAssertTrue(exists(clip), "serial \(serial)")
             e = nil; mine.pull()
