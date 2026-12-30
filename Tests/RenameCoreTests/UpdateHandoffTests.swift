@@ -107,4 +107,29 @@ final class UpdateHandoffTests: ScratchTestCase {
         XCTAssertFalse(UpdateHandoff.leaveFailureToApp("reason", transaction: transaction, parentPath: app, ownPath: app), "the app stops watching once ready exists")
         XCTAssertFalse(exists(failure.path))
     }
+
+    // MARK: Engine health
+
+    /// An update installed because the engine was failing must not be reported as failed when it
+    /// still fails, but an engine that worked before the update has to work after it.
+    func testAcknowledgmentComparesEngineHealthWithTheVersionBefore() throws {
+        let (_, transaction) = try fixture()
+        XCTAssertTrue(UpdateHealth.isAcceptable(engineHealthy: true, at: transaction))
+        XCTAssertFalse(UpdateHealth.isAcceptable(engineHealthy: false, at: transaction), "the update broke a working engine")
+        try UpdateHealth.recordEngineBeforeUpdate(healthy: true, at: transaction)
+        XCTAssertFalse(UpdateHealth.isAcceptable(engineHealthy: false, at: transaction))
+        try UpdateHealth.recordEngineBeforeUpdate(healthy: false, at: transaction)
+        XCTAssertTrue(UpdateHealth.isAcceptable(engineHealthy: false, at: transaction), "no worse than before")
+        XCTAssertTrue(UpdateHealth.isAcceptable(engineHealthy: true, at: transaction))
+    }
+    #if DIRECT_UI_TESTS
+    @MainActor func testUpdateCheckContinuesWhenTheEngineIsUnhealthy() async throws {
+        let journal = URL(fileURLWithPath: try file("invalid.json", contents: "invalid journal")), previous = AppDelegate.model
+        defer { AppDelegate.model = previous }
+        let model = makeModel(journal)
+        AppDelegate.model = model
+        XCTAssertFalse(model.startupHealthy)
+        try await AppUpdater().waitForIdle()
+    }
+    #endif
 }

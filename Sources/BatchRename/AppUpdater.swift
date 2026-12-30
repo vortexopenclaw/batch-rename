@@ -22,11 +22,11 @@ struct InstallPlan: Codable {
         checkedAtStartup = true
         check(automatic: true)
     }
-    private func waitForIdle() async throws {
+    /// Engine health is deliberately not required: an update may be the fix for an engine that cannot start.
+    func waitForIdle() async throws {
         while AppDelegate.model?.busy == true {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
-        guard AppDelegate.model?.startupHealthy == true else { throw RenameError("Updates require a healthy rename engine. Resolve the startup error first.") }
     }
     func check(automatic: Bool = false) {
         guard !busy else { return }
@@ -64,6 +64,7 @@ struct InstallPlan: Codable {
                     guard let parentLaunch = NSRunningApplication.current.launchDate else { throw RenameError("Cannot establish parent identity; original retained.") }
                     try Self.requireOnlyInstance(original, allowed: [getpid()])
                     let plan = InstallPlan(original: original, transaction: transaction, manifest: manifest, parent: getpid(), token: UUID().uuidString, parentLaunch: parentLaunch)
+                    try UpdateHealth.recordEngineBeforeUpdate(healthy: model.startupHealthy, at: transaction)
                     let planURL = transaction.appendingPathComponent("plan.json")
                     try JSONEncoder().encode(plan).write(to: planURL, options: .withoutOverwriting)
                     process.executableURL = Bundle.main.executableURL; process.arguments = ["--update-install", planURL.path]
@@ -253,7 +254,7 @@ struct InstallPlan: Codable {
     }
     private static var cleanedUp = false
     static func acknowledge() {
-        guard AppDelegate.model?.startupHealthy == true else { return }
+        guard let model = AppDelegate.model else { return }
         let args = CommandLine.arguments
         var active: URL?
         if args.count == 4, args[1] == "--update-health" {
@@ -264,11 +265,11 @@ struct InstallPlan: Codable {
                       plan.transaction.deletingLastPathComponent() == plan.original.deletingLastPathComponent() else { throw RenameError("Install plan does not describe this app") }
                 try UpdateInstaller.physical(plan.transaction)
                 try UpdateInstaller.validateBundle(plan.original, manifest: plan.manifest)
-                try UpdateHealth.acknowledge(at: plan.transaction, token: args[3], expectedToken: plan.token, healthy: true)
+                try UpdateHealth.acknowledge(at: plan.transaction, token: args[3], expectedToken: plan.token, healthy: UpdateHealth.isAcceptable(engineHealthy: model.startupHealthy, at: plan.transaction))
             } catch { /* No acknowledgment means the backup remains available for recovery. */ }
         }
         // Housekeeping runs once per healthy launch, after any acknowledgment above.
-        guard !cleanedUp else { return }; cleanedUp = true
+        guard model.startupHealthy, !cleanedUp else { return }; cleanedUp = true
         let original = Bundle.main.bundleURL, info = Bundle.main.infoDictionary
         // Before clearing markers, which would make an old attempt look recent.
         UpdateTransactions.removeFailedAttempts(original: original, active: active)

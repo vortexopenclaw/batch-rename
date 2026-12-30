@@ -237,7 +237,7 @@ public enum UpdateTransactions {
     }
     static let remnants = ["release.zip", "install", "stage"]
     /// Small files that mean nothing once an attempt has replaced nothing.
-    static let attemptRecords: Set<String> = ["plan.json", "ready", "original-info.plist", "original-code.sha256", UpdateHandoff.failureFile, recoveryMarker]
+    static let attemptRecords: Set<String> = ["plan.json", "ready", "original-info.plist", "original-code.sha256", UpdateHandoff.failureFile, UpdateHealth.engineFailedBefore, recoveryMarker]
     static let failedAttemptAge: TimeInterval = 24 * 60 * 60
     /// Removes the leftovers of attempts that replaced nothing, once nothing in them has changed for a day.
     /// Anything unknown stays: a backup, an acknowledgment, another app's or an unreadable plan, or extra files.
@@ -462,6 +462,16 @@ public enum UpdateHandoff {
 }
 
 public enum UpdateHealth {
+    static let engineFailedBefore = "engine-unavailable-before-update"
+    /// Run by the app being updated.
+    public static func recordEngineBeforeUpdate(healthy: Bool, at transaction: URL) throws {
+        if !healthy { try Data().write(to: transaction.appendingPathComponent(engineFailedBefore), options: .withoutOverwriting) }
+    }
+    /// Run by the updated app. An engine failure means the update failed, unless the previous version
+    /// already had one: then going back would not help, and the update may be a step toward the fix.
+    public static func isAcceptable(engineHealthy: Bool, at transaction: URL) -> Bool {
+        engineHealthy || FileManager.default.fileExists(atPath: transaction.appendingPathComponent(engineFailedBefore).path)
+    }
     public static func acknowledge(at directory: URL, token: String, expectedToken: String, healthy: Bool) throws {
         guard healthy, UUID(uuidString: token) != nil, token == expectedToken else { throw RenameError("Startup acknowledgment rejected") }
         try UpdateInstaller.physical(directory)
