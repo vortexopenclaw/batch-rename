@@ -172,5 +172,45 @@ final class AppFixTests: ScratchTestCase {
         m.add([url(f)]); try await waitForIdle(m)
         XCTAssertEqual(Set(m.rows.map(\.original)), [front, rear])
     }
+
+    // MARK: 4. A failed rename rescans, so a retry works
+
+    @MainActor func testRetryAfterFileChangedSincePreview() async throws {
+        let a = try file("a.txt"), b = try file("b.txt")
+        let m = try await model([a, b])
+        m.setOverride(try row(m, "a.txt").id, to: "typed.txt"); try await waitForIdle(m)
+        try append(" more", to: a)
+        m.apply(); try await waitForIdle(m)
+        XCTAssertTrue(m.message.hasPrefix("Stopped: "), m.message)
+        XCTAssertEqual(try row(m, "a.txt").proposed, "typed.txt")
+        m.apply(); try await waitForIdle(m)
+        XCTAssertEqual(m.message, "Renamed 2 files.")
+        XCTAssertTrue(exists(root.appendingPathComponent("typed.txt").path)); XCTAssertTrue(exists(root.appendingPathComponent("bX.txt").path))
+    }
+    @MainActor func testRetryKeepsCompletedRowsAndNamesOfReplacedFiles() async throws {
+        let a = try file("a.txt"), b = try file("b.txt")
+        let m = try await model([a, b])
+        let id = try row(m, "b.txt").id
+        m.setOverride(id, to: "typed.txt"); try await waitForIdle(m)
+        // Most editors save by replacing the file, which changes its identity.
+        try FileManager.default.removeItem(atPath: b); try file("b.txt", contents: "saved again")
+        m.selection = [id]
+        m.apply(); try await waitForIdle(m)
+        XCTAssertTrue(m.message.hasPrefix("Renamed 1 file. Stopped: "), m.message)
+        XCTAssertTrue(m.message.hasSuffix("Undo is available."), m.message)
+        XCTAssertTrue(try row(m, "a.txt").done)
+        XCTAssertEqual(try row(m, "b.txt").proposed, "typed.txt"); XCTAssertEqual(m.selection, [id])
+        m.apply(); try await waitForIdle(m)
+        XCTAssertEqual(try String(contentsOfFile: root.appendingPathComponent("typed.txt").path, encoding: .utf8), "saved again")
+    }
+    @MainActor func testTypedNameDoesNotMoveToAnotherFolderAtTheSamePath() async throws {
+        let card = root.appendingPathComponent("card"); try file("IMG_1.jpg", in: card)
+        let m = try await model([card.path])
+        m.setOverride(try row(m, "IMG_1.jpg").id, to: "party.jpg"); try await waitForIdle(m)
+        try FileManager.default.moveItem(at: card, to: root.appendingPathComponent("ejected"))
+        try file("IMG_1.jpg", in: card)
+        m.rebuild(); try await waitForIdle(m)
+        XCTAssertEqual(try row(m, "IMG_1.jpg").proposed, "IMG_1X.jpg")
+    }
 }
 #endif

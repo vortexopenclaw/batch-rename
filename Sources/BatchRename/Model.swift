@@ -572,7 +572,19 @@ struct PathMap {
         var seen = Set<EntryKey>()
         let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
-        let previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
+        var previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
+        // Saving often replaces a file. The new one at the same path in the same folder is
+        // still that row, so it keeps its id and its typed name.
+        let pending = Dictionary(rows.filter { !$0.done }.map { ($0.entry.path, $0) }, uniquingKeysWith: { first, _ in first })
+        for entry in report.entries where previous[key(entry)] == nil {
+            guard let row = pending[entry.path], row.entry.parent.sameLocation(entry.parent) else { continue }
+            let old = key(row.entry), new = key(entry)
+            previous[new] = row.id
+            overrides[new] = overrides.removeValue(forKey: old)
+            editOrder[new] = editOrder.removeValue(forKey: old)
+            manualRank[new] = manualRank.removeValue(forKey: old)
+            if keepAutomatic.remove(old) != nil { keepAutomatic.insert(new) }
+        }
         var scanned = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
             Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.name, proposed: $0.name, automatic: $0.name, done: frozen.contains(key($0)))
         }
@@ -779,9 +791,10 @@ struct PathMap {
             outcome = ModelText.stopped(error.localizedDescription, renamed: renamed > 0 ? ModelText.renamed(files: files, folders: folders) : nil, undo: canUndo)
         }
         if renamed > 0 { recordRecent(operation.text) }
-        preview()
+        // A stopped batch usually means a file changed after the preview; only a rescan
+        // reads its new details, so a retry can work.
+        if case .failure = result { rebuild() } else { preview(); drainPending() }
         finishQuitIfRequested()
-        drainPending()
     }
     func undo() { startUndo(through: nil) }
     func undoThrough(_ batch: UUID) { startUndo(through: batch) }
