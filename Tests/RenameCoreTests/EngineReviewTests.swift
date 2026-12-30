@@ -110,4 +110,25 @@ final class EngineReviewTests: VolumeTestCase {
             e = nil; mine.pull()
         }
     }
+
+    /// Two cards with one UUID (cloned, or formatted by a camera that always writes the same serial).
+    func testCompletedPathsKeepsCardsWithTheSameUUIDApart() throws {
+        let one = try disk("ExFAT", "one")
+        one.pull()
+        let image = root.appendingPathComponent("two.dmg"), mount = root.appendingPathComponent("mnt-two")
+        try FileManager.default.copyItem(at: one.image, to: image)
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        let two = Disk("ExFAT", image: image, mount: mount)
+        addTeardownBlock { two.pull() }
+        try one.attach(); try two.attach()
+        let uuids = try [one, two].map { try $0.mount.resourceValues(forKeys: [.volumeUUIDStringKey]).volumeUUIDString }
+        guard uuids[0] != nil, uuids[0] == uuids[1], one.device != two.device else { throw XCTSkip("The copies did not mount with one UUID") }
+        let clips = try [file("DCIM/a.mp4", in: one.mount), file("DCIM/b.mp4", in: two.mount)]
+        let e = try engine()
+        try e.apply(Planner.plan(clips.map { try Entry($0) }, operation: operation("X")))
+        let completed = e.completedPaths
+        XCTAssertEqual(completed.count, 2)
+        for (path, identity) in completed { XCTAssertEqual(identity, try Identity.read(path), path) }
+        try e.undo(); XCTAssertTrue(clips.allSatisfy(exists))
+    }
 }

@@ -654,16 +654,17 @@ public final class Engine {
             tree.create(step.destination).value = (step.identity, step.volume)
         }
         let paths = tree.values()
-        // One lookup per volume: any folder of a completed path that is on it tells its device.
-        var devices: [String: Int32] = [:], volumes: [Int32: String] = [:], looked = Set<String>()
-        for (path, item) in paths {
-            guard let volume = item.volume, devices[volume] == nil else { continue }
+        // Every folder tells its own device, since two connected cards can have the same UUID.
+        // The UUID is looked up once per device.
+        var devices: [String: Int32?] = [:], volumes: [Int32: String] = [:]
+        return Dictionary(uniqueKeysWithValues: paths.map { path, item in
+            guard let volume = item.volume else { return (path, item.identity) }
             let folder = (path as NSString).deletingLastPathComponent
-            guard looked.insert(folder).inserted, let device = try? Identity.read(folder).device else { continue }
+            if devices[folder] == nil { devices[folder] = .some(try? Identity.read(folder).device) }
+            guard let device = devices[folder]! else { return (path, item.identity) }
             if volumes[device] == nil { volumes[device] = Self.volumeUUID(folder) ?? "" }
-            devices[volumes[device]!] = device
-        }
-        return paths.mapValues { item in item.volume.flatMap { devices[$0] }.map { item.identity.onDevice($0) } ?? item.identity }
+            return (path, volumes[device] == volume ? item.identity.onDevice(device) : item.identity)
+        })
     }
     public var canUndo: Bool { journal.steps.contains(where: \.applied) }
     /// Batches with renames in effect, newest first.
