@@ -138,7 +138,7 @@ struct PathMap {
     // MARK: Settings
 
     @Published var operation = RenameOperation() {
-        didSet { guard operation != oldValue else { return }; usedNumbers = []; resetNotes(); preview() }
+        didSet { guard operation != oldValue else { return }; usedNumbers = [:]; resetNotes(); preview() }
     }
     @Published var files = true { didSet { if files != oldValue { resetNotes(); rebuild() } } }
     @Published var folders = false { didSet { if folders != oldValue { resetNotes(); rebuild() } } }
@@ -159,15 +159,16 @@ struct PathMap {
     @Published var listOrder = ListOrder.created {
         didSet {
             guard listOrder != oldValue else { return }
-            if listOrder == .manual && !movingRows { rankManually(visibleRows) }
+            if listOrder == .manual && !movingRows { rankManually(rows) }
             resetNotes(); preview()
         }
     }
     private var manualRank: [EntryKey: Int] = [:]
     private var movingRows = false
     /// Positions already used by rows completed with the current settings. Rows left after a
-    /// cancelled batch, or added later, take the free ones instead of starting over.
-    private var usedNumbers = Set<Int>()
+    /// cancelled batch, or added later, take the free ones instead of starting over. Undo
+    /// frees only the numbers of the rows it restores.
+    private var usedNumbers: [EntryKey: Int] = [:]
 
     // MARK: Operation state
 
@@ -333,7 +334,7 @@ struct PathMap {
         guard state == .idle else { return }
         rows = []; selection = []; excluded = []; inventory.roots = []
         overrides = [:]; editOrder = [:]; keepAutomatic = []; disabledTypes = []; scanIssues = []; scanNotes = []
-        manualRank = [:]; usedNumbers = []
+        manualRank = [:]; usedNumbers = [:]
         plan = []; proposalCount = 0
         generation += 1; validatedGeneration = generation
         notes = []; outcome = ModelText.clearedList
@@ -345,8 +346,9 @@ struct PathMap {
     // MARK: Numbering order
 
     var canReorder: Bool { state == .idle && !inlineEditing && operation.action == .number }
+    /// Ranks every row, so hidden rows keep their places and undo restores completed ones.
     private func rankManually(_ rows: [Row]) {
-        manualRank = Dictionary(rows.filter { !$0.done }.enumerated().map { (key($1.entry), $0) }, uniquingKeysWith: { first, _ in first })
+        manualRank = Dictionary(rows.enumerated().map { (key($1.entry), $0) }, uniquingKeysWith: { first, _ in first })
     }
     /// Moves pending rows in front of the visible row at `index` and switches to manual order.
     @discardableResult func moveRows(_ ids: Set<UUID>, before index: Int) -> Bool {
@@ -354,7 +356,12 @@ struct PathMap {
         let moving = visible.filter { ids.contains($0.id) && !$0.done }
         guard canReorder, !moving.isEmpty else { return false }
         let moved = Set(moving.map(\.id)), split = min(max(index, 0), visible.count)
-        rankManually(visible[..<split].filter { !moved.contains($0.id) } + moving + visible[split...].filter { !moved.contains($0.id) })
+        var result = rows.filter { !moved.contains($0.id) }
+        // Land just before the next row shown, or just after the last one.
+        let next = visible[split...].first { !moved.contains($0.id) }?.id, last = visible.last { !moved.contains($0.id) }?.id
+        let place = result.firstIndex { $0.id == next } ?? result.firstIndex { $0.id == last }.map { $0 + 1 } ?? 0
+        result.insert(contentsOf: moving, at: place)
+        rankManually(result)
         if listOrder == .manual { resetNotes(); preview() } else { movingRows = true; listOrder = .manual; movingRows = false }
         return true
     }
@@ -614,9 +621,10 @@ struct PathMap {
         }
         let visible = Set(visibleRows.map(\.id))
         var updated = ordered(rows), proposals: [Proposal] = [], index = 0
+        let used = operation.action == .number ? Set(usedNumbers.values) : []
         var automatics: [Int: NamePreview] = [:]
         for i in updated.indices where !updated[i].done && visible.contains(updated[i].id) {
-            repeat { index += 1 } while operation.action == .number && usedNumbers.contains(index)
+            repeat { index += 1 } while used.contains(index)
             updated[i].number = index
             let entry = updated[i].entry
             let context = TokenContext(index: index, modified: entry.modified)
@@ -711,6 +719,8 @@ struct PathMap {
         overrides = rekey(overrides, droppingRenamed: !reverse)
         editOrder = rekey(editOrder, droppingRenamed: !reverse)
         keepAutomatic = Set(rekey(Dictionary(uniqueKeysWithValues: keepAutomatic.map { ($0, true) }), droppingRenamed: !reverse).keys)
+        manualRank = rekey(manualRank, droppingRenamed: false)
+        usedNumbers = rekey(usedNumbers, droppingRenamed: reverse)
         var updated = rows, changed = Set<UUID>()
         for i in updated.indices {
             let (path, renamed) = moves.map(updated[i].entry.path)
@@ -770,7 +780,7 @@ struct PathMap {
         let remapped = remapPaths(steps, reverse: false), changed = remapped.renamed
         var updated = remapped.rows
         for i in updated.indices where changed.contains(updated[i].id) {
-            if let number = updated[i].number { usedNumbers.insert(number) }
+            if let number = updated[i].number { usedNumbers[key(updated[i].entry)] = number }
             updated[i].done = true; updated[i].proposed = updated[i].entry.name; updated[i].manual = false
             updated[i].problem = nil; updated[i].problemName = nil
         }
@@ -822,7 +832,6 @@ struct PathMap {
         let remapped = remapPaths(undone.reversed(), reverse: true)
         rows = remapped.rows
         keepCompanionsListed(rows.filter { !$0.done || remapped.renamed.contains($0.id) })
-        usedNumbers = []
         for step in undone.reversed() { moveCompleted(from: step.destination, to: step.source, identity: nil) }
         state = .idle
         refreshHistory()
