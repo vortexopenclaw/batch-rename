@@ -78,4 +78,36 @@ final class EngineReviewTests: VolumeTestCase {
             e = nil
         }
     }
+
+    /// Clears the volume serial of an unpartitioned FAT image, as some cameras format cards.
+    private func fatCard(_ name: String, serial: Bool) throws -> Disk {
+        let image = root.appendingPathComponent(name + ".dmg"), mount = root.appendingPathComponent("mnt-card")
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        guard Disk.hdiutil(["create", "-size", "40m", "-layout", "NONE", "-fs", "MS-DOS FAT16", "-volname", "BRT", "-o", image.path, "-quiet"]) == 0 else { throw XCTSkip("Cannot create a FAT image here") }
+        if !serial {
+            let h = try FileHandle(forUpdating: image)
+            try h.seek(toOffset: 0x36); XCTAssertEqual(try h.read(upToCount: 5), Data("FAT16".utf8))
+            try h.seek(toOffset: 0x27); try h.write(contentsOf: Data([0, 0, 0, 0])); try h.close()
+        }
+        let disk = Disk("FAT16", image: image, mount: mount)
+        addTeardownBlock { disk.pull() }
+        return disk
+    }
+    /// A different card in the slot says nothing about files on the one that was renamed.
+    func testAnotherCardWithoutUUIDNeverAbandonsARename() throws {
+        for serial in [true, false] {
+            let mine = try fatCard("mine-\(serial)", serial: serial), other = try fatCard("other-\(serial)", serial: false)
+            try mine.attach()
+            let clip = try file("clip.mp4", in: mine.mount), journal = root.appendingPathComponent("c-\(serial)/undo.json")
+            var e: Engine? = try Engine(journalURL: journal)
+            try e!.apply(Planner.plan([Entry(clip)], operation: operation("X")))
+            mine.pull(); try other.attach()
+            XCTAssertThrowsError(try e!.undo(), "serial \(serial)")
+            XCTAssertTrue(e!.canUndo, "serial \(serial)")
+            other.pull(); try mine.attach()
+            if e!.canUndo { try e!.undo() }
+            XCTAssertTrue(exists(clip), "serial \(serial)")
+            e = nil; mine.pull()
+        }
+    }
 }

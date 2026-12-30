@@ -922,7 +922,8 @@ public final class Engine {
         if fstat(fd, &s) == 0 {
             // Another disk can reuse a device number, and the same disk can return with a new one.
             let sameVolume: Bool
-            if let stored = step.volume, let current = volumeUUID(path, device: s.st_dev) { sameVolume = stored == current }
+            // A disk does not lose its UUID, so one without is not the disk of a step that has one.
+            if let stored = step.volume { sameVolume = stored == volumeUUID(path, device: s.st_dev) }
             else { sameVolume = s.st_dev == step.parent.device }
             if sameVolume, Identity(s).onDevice(step.parent.device) == step.parent { return Parent(fd: fd, device: s.st_dev, step: step) }
         }
@@ -1042,6 +1043,8 @@ public final class Engine {
             // Only a folder that is still in place proves that the item is gone.
             guard code == ENOENT, let again = try? openParent(s) else { throw MoveFailure("Cannot inspect \(m.source): \(errnoText(code))") }
             close(again.fd)
+            // The top folder of every FAT card looks the same. Without a UUID this may be another card.
+            guard s.volume != nil || s.parent.birth != 0 else { throw MoveFailure("This item is not on the connected disk: \(m.source)") }
             throw MoveFailure("This item no longer exists: \(m.source)", missing: true)
         }
         let id = m.parent.identity(current)
