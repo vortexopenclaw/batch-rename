@@ -1155,7 +1155,8 @@ public final class Engine {
     }
     /// Finder's Locked checkbox. Dashcams set it on protected clips.
     private static let lockFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
-    /// Runs a rename with the item's lock taken off, then puts the lock back, also after a failure.
+    /// Takes the item's lock off for good and renames it, so it can be edited afterwards.
+    /// Only a failed rename puts the lock back.
     /// The open descriptor stays with the item, so only the checked item is ever unlocked.
     private func unlocked(_ m: Move, _ s: Step, _ rename: () -> Int32) throws -> Int32 {
         var current = stat()
@@ -1167,7 +1168,7 @@ public final class Engine {
         guard fstat(item, &opened) == 0, m.parent.identity(opened).sameLocation(s.identity) else { throw MoveFailure("A different item is now at \(m.source)") }
         guard fchflags(item, opened.st_flags & ~Self.lockFlags) == 0 else { throw MoveFailure("Cannot unlock this item: \(errnoText(errno)) · \(m.source)") }
         let result = rename(), code = errno
-        fchflags(item, opened.st_flags)
+        if result != 0 { fchflags(item, opened.st_flags) }
         errno = code
         return result
     }

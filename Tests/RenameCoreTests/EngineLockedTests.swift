@@ -18,17 +18,19 @@ final class EngineLockedTests: VolumeTestCase {
         // A plain rename, then a case change, which moves twice.
         XCTAssertEqual(try e.apply(Planner.plan([Entry(locked), Entry(plain)], operation: operation(" E1"))).renamed, 2, label)
         let renamed = folder.appendingPathComponent("clip E1.MP4").path
-        XCTAssertEqual(text(renamed), "clip.MP4", label); XCTAssertTrue(isLocked(renamed), "\(label): still locked")
+        XCTAssertEqual(text(renamed), "clip.MP4", label); XCTAssertFalse(isLocked(renamed), "\(label): unlocked for good")
         XCTAssertFalse(isLocked(folder.appendingPathComponent("other E1.MP4").path), label)
+        lock(renamed) // Locked again by someone else: the case change and undo unlock it too.
         var op = operation("CLIP"); op.action = .replace; op.search = "clip"
         XCTAssertEqual(try e.apply(Planner.plan([Entry(renamed)], operation: op)).renamed, 1, label)
         XCTAssertTrue(try names(folder).contains("CLIP E1.MP4"), label)
+        XCTAssertFalse(isLocked(folder.appendingPathComponent("CLIP E1.MP4").path), label)
+        lock(folder.appendingPathComponent("CLIP E1.MP4").path)
         try e.undo(); try e.undo()
-        XCTAssertTrue(try names(folder).contains("clip.MP4"), label); XCTAssertTrue(isLocked(locked), "\(label): locked after undo")
+        XCTAssertTrue(try names(folder).contains("clip.MP4"), label); XCTAssertFalse(isLocked(locked), "\(label): unlocked after undo")
         XCTAssertEqual(try temporaries(folder), [], label)
-        lchflags(locked, 0)
     }
-    func testLockedFilesAreRenamedAndStayLocked() throws {
+    func testLockedFilesAreRenamedAndUnlocked() throws {
         try check(in: root.appendingPathComponent("local"), "local")
         for fs in ["ExFAT", "MS-DOS", "HFS+"] { let card = try disk(fs, "lock"); try check(in: card.mount.appendingPathComponent("DCIM"), fs); card.pull() }
     }
@@ -48,9 +50,9 @@ final class EngineLockedTests: VolumeTestCase {
         lock(folder); lock(link)
         let e = try engine()
         XCTAssertEqual(try e.apply(Planner.plan([Entry(folder), Entry(link)], operation: operation("X"))).renamed, 2)
-        XCTAssertTrue(isLocked(folder + "X")); XCTAssertTrue(isLocked(link + "X")); XCTAssertFalse(isLocked(folder + "X/a.txt"))
+        XCTAssertFalse(isLocked(folder + "X")); XCTAssertFalse(isLocked(link + "X"))
         XCTAssertEqual(try e.undo().renamed, 2)
-        XCTAssertTrue(isLocked(folder)); XCTAssertTrue(isLocked(link))
+        XCTAssertFalse(isLocked(folder)); XCTAssertFalse(isLocked(link))
     }
     func testFailedRenameLeavesTheLock() throws {
         let clip = try file("clip"), e = try engine(), plan = try Planner.plan([Entry(clip)], operation: operation("X"))
