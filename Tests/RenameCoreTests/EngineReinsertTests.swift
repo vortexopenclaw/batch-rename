@@ -79,10 +79,42 @@ final class EngineReinsertTests: VolumeTestCase {
             e = nil; card.pull()
         }
     }
+    /// macOS 15 gives a FAT card a new random UUID at every mount and can move a renamed file's
+    /// modification time by seconds. The folder and file details still identify it.
+    func testFATCardWithARandomUUIDIsRecognizedByItsContents() throws {
+        let card = try disk("MS-DOS", "random")
+        let paths = try ["DCIM/undo.mp4", "top.mp4", "DCIM/edited.mp4", "gone.mp4"].map { try file($0, in: card.mount) }
+        var steps = try paths.map { try step($0, done: true) }
+        for i in steps.indices {
+            steps[i].volume = "33199574-3BC8-4CE9-8EC9-1A5CB7987ADE"
+            steps[i].identity = steps[i].identity.onDevice(12345).withModified(steps[i].identity.modified - 4); steps[i].parent = steps[i].parent.onDevice(12345)
+            try move(steps[i].source, steps[i].destination)
+        }
+        try append(steps[2].destination); unlink(steps[3].destination)
+        try writeJournal(Journal(steps: steps))
+        var e: Engine? = try engine()
+        let device = card.device
+        XCTAssertTrue(e!.completedPaths.values.allSatisfy { $0.device == device })
+        for id in steps.reversed().map(\.batch) { _ = try? e!.undo(through: id) }
+        XCTAssertTrue(exists(paths[0])); XCTAssertTrue(exists(paths[1])); XCTAssertFalse(exists(paths[2]), "Edited")
+        XCTAssertEqual(e!.steps.first { $0.source == paths[3] }?.abandoned, nil, "An unconfirmed card does not prove a deletion")
+        e = nil; card.pull()
+    }
+    func testRandomFATUUIDsProveNothing() {
+        let random = "33199574-3BC8-4CE9-8EC9-1A5CB7987ADE", other = "50273B5D-1157-4586-80C7-1745259F24A6"
+        let derived = "01814969-74AC-3156-95AC-2BB9C8823041", another = "8D19BDB0-0238-3A2F-974F-F407C345E635"
+        for fat in [true, false] {
+            XCTAssertEqual(SameDisk(stored: random, now: random, msdos: fat), .yes)
+            XCTAssertEqual(SameDisk(stored: derived, now: another, msdos: fat), .no)
+            XCTAssertEqual(SameDisk(stored: derived, now: nil, msdos: fat), .no)
+            XCTAssertEqual(SameDisk(stored: random, now: other, msdos: fat), fat ? .unknown : .no)
+            XCTAssertEqual(SameDisk(stored: derived, now: random, msdos: fat), fat ? .unknown : .no)
+        }
+    }
     func testOnlyOneTemporaryInodeWithEqualDetailsMatches() throws {
         let id = try Identity.read(file("a")), other = try Identity.read(file("b", contents: "other"))
         let a = id.withInode(.max - 1)
-        XCTAssertTrue(a.sameLocation(id)); XCTAssertTrue(id.sameLocation(a)); XCTAssertTrue(a.unchanged(id, network: false))
+        XCTAssertTrue(a.sameLocation(id)); XCTAssertTrue(id.sameLocation(a)); XCTAssertTrue(a.unchanged(id, looseTimes: false))
         XCTAssertFalse(a.sameLocation(id.withInode(.max - 2)), "Two temporary inodes in one mount are two files")
         XCTAssertFalse(id.sameLocation(id.withInode(id.inode + 1)))
         XCTAssertFalse(a.sameLocation(other))

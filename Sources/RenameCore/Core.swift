@@ -11,6 +11,17 @@ public struct RenameError: LocalizedError {
 public enum Action: String, CaseIterable, Codable { case append = "Add text to end", prepend = "Add text to beginning", replace = "Find & replace", number = "Rename and number" }
 public enum Scope: String, CaseIterable, Codable { case base = "Base name", ext = "Extension", full = "Full filename" }
 public enum Occurrences: String, CaseIterable { case all = "All occurrences", first = "First occurrence" }
+/// Whether a volume is the one recorded with a step.
+enum SameDisk {
+    case yes, no, unknown
+    /// macOS 15 gives a FAT card a random (version 4) UUID at every mount, which proves nothing.
+    init(stored: String, now: String?, msdos: Bool) {
+        func random(_ id: String) -> Bool { id.count == 36 && Array(id.utf8)[14] == UInt8(ascii: "4") }
+        if stored == now { self = .yes }
+        else if msdos, let now, random(stored) || random(now) { self = .unknown }
+        else { self = .no }
+    }
+}
 public struct NamePreview {
     public var name: String
     public var sourceMatches: [NSRange] = []
@@ -25,6 +36,9 @@ func errnoText(_ code: Int32) -> String { String(cString: strerror(code)) }
 struct VolumeFacts {
     var type = "", source = "", network = false
     var fat: Bool { type == "msdos" || type == "exfat" }
+    /// File servers, and FAT cards on macOS 15, can correct a modification time seconds after a
+    /// file was written or renamed. A changed size still shows an edit there.
+    var looseTimes: Bool { network || type == "msdos" }
     init(_ folder: String) { var fs = statfs(); self.init(statfs(folder, &fs) == 0 ? fs : nil) }
     init(fd: Int32) { var fs = statfs(); self.init(fstatfs(fd, &fs) == 0 ? fs : nil) }
     private init(_ facts: statfs?) {
@@ -222,16 +236,16 @@ public struct Identity: Codable, Equatable, Sendable {
     /// The same entry seen under another device number, which changes when a disk is reinserted.
     func onDevice(_ device: Int32) -> Identity { Identity(self, device: device) }
     func withInode(_ inode: UInt64) -> Identity { Identity(self, device: device, inode: inode) }
-    private init(_ i: Identity, device: Int32, inode: UInt64? = nil) { self.device = device; self.inode = inode ?? i.inode; birth = i.birth; nanos = i.nanos; kind = i.kind; size = i.size; modified = i.modified; modifiedNanos = i.modifiedNanos }
+    func withModified(_ modified: Int64) -> Identity { Identity(self, device: device, modified: modified) }
+    private init(_ i: Identity, device: Int32, inode: UInt64? = nil, modified: Int64? = nil) { self.device = device; self.inode = inode ?? i.inode; birth = i.birth; nanos = i.nanos; kind = i.kind; size = i.size; self.modified = modified ?? i.modified; modifiedNanos = i.modifiedNanos }
     public static func read(_ path: String) throws -> Identity {
         var s = stat()
         guard lstat(path, &s) == 0 else { throw RenameError("Cannot inspect \(path): \(errnoText(errno))") }
         return Identity(s)
     }
-    /// The same item with the same content. File servers can correct a file's modification time
-    /// seconds after it was written, so only its size counts there.
-    func unchanged(_ other: Identity, network: Bool) -> Bool {
-        sameLocation(other) && size == other.size && (network || (modified == other.modified && modifiedNanos == other.modifiedNanos))
+    /// The same item with the same content, going by size alone where times are not reliable.
+    func unchanged(_ other: Identity, looseTimes: Bool) -> Bool {
+        sameLocation(other) && size == other.size && (looseTimes || (modified == other.modified && modifiedNanos == other.modifiedNanos))
     }
     /// The same directory entry object, ignoring content edits (size and modification time).
     public func sameLocation(_ other: Identity) -> Bool {
@@ -701,14 +715,15 @@ public final class Engine {
         let paths = tree.values()
         // Every folder tells its own device, since two connected cards can have the same UUID.
         // The UUID is looked up once per device.
-        var devices: [String: Int32?] = [:], volumes: [Int32: String] = [:]
+        var devices: [String: Int32?] = [:], volumes: [Int32: (id: String, msdos: Bool)] = [:]
         return Dictionary(uniqueKeysWithValues: paths.map { path, item in
             guard let volume = item.volume else { return (path, item.identity) }
             let folder = (path as NSString).deletingLastPathComponent
             if devices[folder] == nil { devices[folder] = .some(try? Identity.read(folder).device) }
             guard let device = devices[folder]! else { return (path, item.identity) }
-            if volumes[device] == nil { volumes[device] = Self.volumeUUID(folder) ?? "" }
-            return (path, volumes[device] == volume ? item.identity.onDevice(device) : item.identity)
+            if volumes[device] == nil { volumes[device] = (Self.volumeUUID(folder) ?? "", VolumeFacts(folder).type == "msdos") }
+            let now = volumes[device]!
+            return (path, SameDisk(stored: volume, now: now.id, msdos: now.msdos) != .no ? item.identity.onDevice(device) : item.identity)
         })
     }
     public var canUndo: Bool { journal.steps.contains(where: \.applied) }
@@ -947,6 +962,8 @@ public final class Engine {
     /// A step's open folder, and the device number its volume has now.
     private struct Parent {
         let fd: Int32, device: Int32, step: Step
+        /// The volume carries the UUID journaled with the step.
+        let confirmed: Bool
         /// Identity in terms of the device number journaled with the step.
         func identity(_ s: stat) -> Identity { Identity(s).onDevice(s.st_dev == device ? step.identity.device : -1) }
     }
@@ -967,11 +984,13 @@ public final class Engine {
         var s = stat()
         if fstat(fd, &s) == 0 {
             // Another disk can reuse a device number, and the same disk can return with a new one.
-            let sameVolume: Bool
+            let sameVolume: Bool, confirmed: Bool
             // A disk does not lose its UUID, so one without is not the disk of a step that has one.
-            if let stored = step.volume { sameVolume = stored == volumeUUID(path, device: s.st_dev) }
-            else { sameVolume = s.st_dev == step.parent.device }
-            if sameVolume, Identity(s).onDevice(step.parent.device) == step.parent { return Parent(fd: fd, device: s.st_dev, step: step) }
+            if let stored = step.volume {
+                let same = SameDisk(stored: stored, now: volumeUUID(path, device: s.st_dev), msdos: VolumeFacts(fd: fd).type == "msdos")
+                sameVolume = same != .no; confirmed = same == .yes
+            } else { sameVolume = s.st_dev == step.parent.device; confirmed = false }
+            if sameVolume, Identity(s).onDevice(step.parent.device) == step.parent { return Parent(fd: fd, device: s.st_dev, step: step, confirmed: confirmed) }
         }
         close(fd)
         throw MoveFailure("The folder was replaced or its disk is not connected: \(path)")
@@ -1054,7 +1073,7 @@ public final class Engine {
     // MARK: Moves
 
     /// A checked move holding its parent folder open.
-    private struct Move { let parent: Parent; var fd: Int32 { parent.fd }; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool, network: Bool }
+    private struct Move { let parent: Parent; var fd: Int32 { parent.fd }; let source: String, destination: String; let sourceName: String, destinationName: String; let exclusive: Bool, looseTimes: Bool }
     /// Errors after which a rename may still have reached the disk.
     private static let uncertainErrors: Set<Int32> = [EIO, ENXIO, ENODEV, EINTR, ETIMEDOUT, ESTALE, EBADF, ENOTCONN, ECONNRESET, EPIPE]
 
@@ -1067,7 +1086,7 @@ public final class Engine {
         let parent = try openParent(s)
         do {
             let move = Move(parent: parent, source: source, destination: destination, sourceName: (source as NSString).lastPathComponent, destinationName: (destination as NSString).lastPathComponent,
-                            exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent), network: VolumeFacts(fd: parent.fd).network)
+                            exclusive: try exclusiveRename(in: (source as NSString).deletingLastPathComponent), looseTimes: VolumeFacts(fd: parent.fd).looseTimes)
             try checkSource(move, s, undo: undo)
             var occupant = stat()
             // Equivalent spellings always go through a temporary hop, so any entry is in the way.
@@ -1088,12 +1107,12 @@ public final class Engine {
             // Only a folder that is still in place proves that the item is gone.
             guard code == ENOENT, let again = try? openParent(s) else { throw MoveFailure("Cannot inspect \(m.source): \(errnoText(code))") }
             close(again.fd)
-            // The top folder of every FAT card looks the same. Without a UUID this may be another card.
-            guard s.volume != nil || s.parent.birth != 0 else { throw MoveFailure("This item is not on the connected disk: \(m.source)") }
+            // The top folder of every FAT card looks the same. Without a matching UUID this may be another card.
+            guard again.confirmed || s.parent.birth != 0 else { throw MoveFailure("This item is not on the connected disk: \(m.source)") }
             throw MoveFailure("This item no longer exists: \(m.source)", missing: true)
         }
         let id = m.parent.identity(current)
-        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id.unchanged(s.identity, network: m.network) else {
+        guard Self.ignoresContent(s, undo: undo) ? id.sameLocation(s.identity) : id.unchanged(s.identity, looseTimes: m.looseTimes) else {
             throw MoveFailure(id.sameLocation(s.identity) ? "The file changed: \(m.source)" : "A different item is now at \(m.source)")
         }
     }
@@ -1155,7 +1174,7 @@ public final class Engine {
                 close(again.fd)
                 return true
             }
-            guard m.parent.identity(cs).unchanged(placeholder, network: m.network) else { return true }
+            guard m.parent.identity(cs).unchanged(placeholder, looseTimes: m.looseTimes) else { return true }
             guard unlinkat(m.fd, m.destinationName, placeholder.folder ? AT_REMOVEDIR : 0) == 0 else { return false }
             fsync(m.fd)
             return true
@@ -1166,7 +1185,7 @@ public final class Engine {
             try callBeforeRename()
             var cp = stat()
             try checkSource(m, s, undo: undo)
-            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp).unchanged(placeholder, network: m.network) else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
+            guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp).unchanged(placeholder, looseTimes: m.looseTimes) else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
             guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
         } catch {
             // Keep the reservation journaled until its placeholder is known to be gone.
