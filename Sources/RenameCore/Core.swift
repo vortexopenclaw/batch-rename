@@ -1123,7 +1123,7 @@ public final class Engine {
             // not source identity. Keep this gap small, then detect substitution below.
             try checkSource(m, s, undo: undo)
             try callBeforeRename()
-            guard renameatx_np(m.fd, m.sourceName, m.fd, m.destinationName, UInt32(RENAME_EXCL)) == 0 else { throw renameFailure(m) }
+            guard try unlocked(m, s, { renameatx_np(m.fd, m.sourceName, m.fd, m.destinationName, UInt32(RENAME_EXCL)) }) == 0 else { throw renameFailure(m) }
         } else { try reserveAndRename(m, s, undo: undo) }
         afterRename?()
         // From here the item has moved. A check that cannot run proves nothing, and an observed
@@ -1147,7 +1147,29 @@ public final class Engine {
     }
     private func renameFailure(_ m: Move) -> MoveFailure {
         let code = errno
-        return MoveFailure("Rename stopped: \(errnoText(code)) · \(m.source)", uncertain: Self.uncertainErrors.contains(code))
+        var folder = stat()
+        if code == EPERM, fstat(m.fd, &folder) == 0, folder.st_flags & Self.lockFlags != 0 {
+            return MoveFailure("The folder is locked. Unlock it in Finder with Get Info, then try again: \((m.source as NSString).deletingLastPathComponent)")
+        }
+        return MoveFailure("\(errnoText(code)) · \(m.source)", uncertain: Self.uncertainErrors.contains(code))
+    }
+    /// Finder's Locked checkbox. Dashcams set it on protected clips.
+    private static let lockFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
+    /// Runs a rename with the item's lock taken off, then puts the lock back, also after a failure.
+    /// The open descriptor stays with the item, so only the checked item is ever unlocked.
+    private func unlocked(_ m: Move, _ s: Step, _ rename: () -> Int32) throws -> Int32 {
+        var current = stat()
+        guard fstatat(m.fd, m.sourceName, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_flags & Self.lockFlags != 0 else { return rename() }
+        let item = openat(m.fd, m.sourceName, O_RDONLY | O_SYMLINK | O_NONBLOCK)
+        guard item >= 0 else { throw MoveFailure("Cannot unlock this item: \(errnoText(errno)) · \(m.source)") }
+        defer { close(item) }
+        var opened = stat()
+        guard fstat(item, &opened) == 0, m.parent.identity(opened).sameLocation(s.identity) else { throw MoveFailure("A different item is now at \(m.source)") }
+        guard fchflags(item, opened.st_flags & ~Self.lockFlags) == 0 else { throw MoveFailure("Cannot unlock this item: \(errnoText(errno)) · \(m.source)") }
+        let result = rename(), code = errno
+        fchflags(item, opened.st_flags)
+        errno = code
+        return result
     }
     /// FAT-family fallback: plain rename() overwrites, so first create the destination
     /// exclusively, journal it, re-check both ends, then rename over that placeholder.
@@ -1186,7 +1208,7 @@ public final class Engine {
             var cp = stat()
             try checkSource(m, s, undo: undo)
             guard fstatat(m.fd, m.destinationName, &cp, AT_SYMLINK_NOFOLLOW) == 0, m.parent.identity(cp).unchanged(placeholder, looseTimes: m.looseTimes) else { throw MoveFailure("Destination changed while reserved; nothing was overwritten: \(m.destination)") }
-            guard renameat(m.fd, m.sourceName, m.fd, m.destinationName) == 0 else { throw renameFailure(m) }
+            guard try unlocked(m, s, { renameat(m.fd, m.sourceName, m.fd, m.destinationName) }) == 0 else { throw renameFailure(m) }
         } catch {
             // Keep the reservation journaled until its placeholder is known to be gone.
             guard discard() else { throw MoveFailure(error.localizedDescription, uncertain: true) }
