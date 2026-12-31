@@ -18,7 +18,7 @@ One `manifest.json` carries two Ed25519 signatures made with the same release ke
 
 ```json
 {
-  "assetKey": "batch-rename/releases/batch-rename-0_1_7-8-<sha256>.zip",
+  "assetKey": "batch-rename/releases/batch-rename-0_1_8-9-<sha256>.zip",
   "build": "6",
   "bundleIdentifier": "com.vortexopenclaw.batch-rename",
   "downloadURL": "https://batch-rename-updates.vortexradar.workers.dev/batch-rename/download",
@@ -29,14 +29,14 @@ One `manifest.json` carries two Ed25519 signatures made with the same release ke
   "minimumMacOS": "14.0.0",
   "sha256": "<64 lowercase hex>",
   "signature": "<base64 legacy Ed25519 signature>",
-  "version": "0.1.7"
+  "version": "0.1.8"
 }
 ```
 
 The decoded payload (schema 1) is:
 
 ```json
-{"assetKey":"batch-rename/releases/batch-rename-0_1_7-8-<sha256>.zip","build":"8","bundleIdentifier":"com.vortexopenclaw.batch-rename","downloadURL":"https://batch-rename-updates.vortexradar.workers.dev/batch-rename/download","issuedAt":"2026-11-22T15:18:12Z","minimumMacOS":"14.0.0","schema":1,"sequence":8,"sha256":"<sha256>","version":"0.1.7"}
+{"assetKey":"batch-rename/releases/batch-rename-0_1_8-9-<sha256>.zip","build":"9","bundleIdentifier":"com.vortexopenclaw.batch-rename","downloadURL":"https://batch-rename-updates.vortexradar.workers.dev/batch-rename/download","issuedAt":"2026-11-22T15:18:12Z","minimumMacOS":"14.0.0","schema":1,"sequence":9,"sha256":"<sha256>","version":"0.1.8"}
 ```
 
 - **Legacy signature (`signature`).** Covers the seven top-level fields (`assetKey`, `build`, `bundleIdentifier`, `downloadURL`, `minimumMacOS`, `sha256`, `version`) re-encoded as Swift sorted-key JSON without escaped slashes. Installed 0.1.3 and earlier clients verify only this and ignore unknown keys such as `envelope`. Its byte encoding is frozen: changing it would strand every installed client. A copy of the 0.1.3 verifier in `Tests/RenameCoreTests/UpdateTests.swift` guards this.

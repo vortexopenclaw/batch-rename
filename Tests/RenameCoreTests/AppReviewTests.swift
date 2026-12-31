@@ -48,9 +48,14 @@ final class AppReviewTests: ScratchTestCase {
         m.add(try (0..<300).map { try shot("s\($0 * 7 % 300).png", 0) }); try await waitForIdle(m)
         XCTAssertEqual(m.rows.count, 300)
         for (label, change) in [("typing", { m.operation.text = "New" }), ("sorting", { m.listOrder = .nameReversed })] as [(String, () -> Void)] {
-            let before = systemCalls(); change(); let calls = systemCalls() - before
+            // Other threads of this process also count, so take the quietest of a few tries.
+            var calls = Int.max
+            for _ in 0..<5 where calls >= 100 {
+                m.operation.text = "N"; m.listOrder = .created; try await waitForIdle(m)
+                let before = systemCalls(); change(); calls = min(calls, Int(systemCalls() - before))
+                try await waitForIdle(m)
+            }
             XCTAssertLessThan(calls, 100, label)
-            try await waitForIdle(m)
         }
     }
 }

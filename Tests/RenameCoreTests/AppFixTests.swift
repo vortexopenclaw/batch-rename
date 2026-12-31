@@ -240,22 +240,18 @@ final class AppFixTests: ScratchTestCase {
         XCTAssertEqual(reads.map(\.path), [])
     }
     @MainActor func testCompletedRowIsNeverPublishedAsPending() async throws {
-        let a = try file("a.txt"), renamed = root.appendingPathComponent("aX.txt")
-        var m: Model? = try await model([a])
+        let a = try file("a.txt")
+        let m = try await model([a])
         var early = 0
-        let applying = m!.$rows.sink { early += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
-        m!.apply(); try await waitForIdle(m)
+        let applying = m.$rows.sink { early += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
+        m.apply(); try await waitForIdle(m)
         applying.cancel()
         XCTAssertEqual(early, 0)
-        for relaunch in [false, true] {
-            if relaunch { m = nil; m = makeModel(journalURL); m!.operation.text = "Y"; m!.add([renamed]) }
-            var pending = 0
-            let watch = m!.$rows.sink { pending += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
-            if !relaunch { m!.operation.text = "Y"; m!.rebuild() }
-            try await waitForIdle(m)
-            watch.cancel()
-            XCTAssertEqual(pending, 0); XCTAssertTrue(try XCTUnwrap(m!.rows.first).done); XCTAssertEqual(m!.pendingCount, 0)
-        }
+        var pending = 0
+        let watch = m.$rows.sink { pending += $0.filter { $0.entry.name == "aX.txt" && !$0.done }.count }
+        m.operation.text = "Y"; m.rebuild(); try await waitForIdle(m)
+        watch.cancel()
+        XCTAssertEqual(pending, 0); XCTAssertTrue(try XCTUnwrap(m.rows.first).done); XCTAssertEqual(m.pendingCount, 0)
     }
 
     // MARK: 6. Edit New Name commits an open editor

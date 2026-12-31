@@ -18,6 +18,11 @@ enum ModelText {
             : String(localized: "\(number(problems)) have problems.")
         return lead + " " + tail
     }
+    static func alreadyRenamed(_ n: Int) -> String {
+        n == 1 ? String(localized: "This item was already renamed. Click Rename Again to change it.")
+            : String(localized: "These \(number(n)) items were already renamed. Click Rename Again to change them.")
+    }
+    static func notFound(_ search: String) -> String { String(localized: "No names contain “\(search)”.") }
     static func renameTitle(_ n: Int) -> String {
         n == 1 ? String(localized: "Rename 1 Item") : String(localized: "Rename \(number(n)) Items")
     }

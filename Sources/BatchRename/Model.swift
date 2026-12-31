@@ -89,6 +89,14 @@ struct EntryKey: Hashable {
     }
 }
 
+/// How a listed item got its current name.
+struct Completion {
+    var identity: Identity
+    /// The name it had before.
+    var original: String
+    var operation: RenameOperation
+}
+
 /// Where finished steps moved paths, including everything inside renamed folders.
 struct PathMap {
     private var moves: [(from: String, to: String)]
@@ -224,9 +232,9 @@ struct PathMap {
     nonisolated(unsafe) static var inspectionForTesting: ((String) -> Void)?
 
     private var inventory = Inventory()
-    /// Entries renamed in this session, like `Engine.completedPaths`, but kept after the
-    /// engine prunes their batch so a rescan never makes them pending again.
-    private var sessionCompleted: [String: Identity] = [:]
+    /// Items renamed while listed. They stay completed across rescans, so the same settings never
+    /// apply twice. Taking an item off the list forgets it, and adding it again starts over.
+    private var completions: [String: Completion] = [:]
     var startupHealthy: Bool { engine != nil }
     private var engine: Engine?
     private var engineFailure: String?
@@ -315,6 +323,7 @@ struct PathMap {
         guard state == .idle else { return }
         let entries = rows.filter { selection.contains($0.id) }.map(\.entry)
         excluded.formUnion(entries.map(\.path))
+        for entry in entries { completions[entry.path] = nil }
         rows.removeAll { selection.contains($0.id) }
         forgetEmptiedRoots(entries)
         selection = []
@@ -335,7 +344,7 @@ struct PathMap {
     }
     func clear() {
         guard state == .idle else { return }
-        rows = []; selection = []; excluded = []; inventory.roots = []
+        rows = []; selection = []; excluded = []; inventory.roots = []; completions = [:]
         overrides = [:]; editOrder = [:]; keepAutomatic = []; disabledTypes = []; scanIssues = []; scanNotes = []
         manualRank = [:]; usedNumbers = [:]
         if listOrder == .manual { listOrder = .created } // A dragged order belongs to the cleared rows.
@@ -346,6 +355,31 @@ struct PathMap {
         message = engineFailure ?? ModelText.clearedList
     }
     private func resetNotes() { notes = []; outcome = nil }
+
+    // MARK: Renaming completed items again
+
+    var completedCount: Int { visibleRows.filter(\.done).count }
+    /// Makes the selected completed rows, or all shown ones, ready for another rename.
+    func renameAgain() {
+        guard state == .idle else { return }
+        let done = visibleRows.filter(\.done), chosen = done.filter { selection.contains($0.id) }
+        guard !done.isEmpty else { return }
+        for row in chosen.isEmpty ? done : chosen {
+            completions[row.entry.path] = nil
+            usedNumbers[key(row.entry)] = nil
+        }
+        // Reads current file details, which may have changed since the rename.
+        resetNotes(); rebuild()
+    }
+    /// Find & replace only touches names that contain the text, so new settings also apply to
+    /// completed rows. Every other action would add to all of them, so those stay completed.
+    private func settle(_ row: inout Row) {
+        let name = row.entry.listedName
+        guard let completion = completions[row.entry.path] else { row.done = false; row.original = name; return }
+        row.done = operation.action != .replace || operation == completion.operation
+        row.original = row.done ? completion.original : name
+        if row.done { row.proposed = name; row.manual = false; row.error = nil; row.problem = nil; row.problemName = nil }
+    }
 
     // MARK: Numbering order
 
@@ -543,14 +577,14 @@ struct PathMap {
     }
     /// Moves a completed path, and anything inside a completed folder, from one path to another.
     private func moveCompleted(from source: String, to destination: String, identity: Identity?) {
-        if identity?.folder ?? sessionCompleted[source]?.folder ?? false {
-            for (path, id) in sessionCompleted where path.hasPrefix(source + "/") {
-                sessionCompleted[path] = nil
-                sessionCompleted[destination + path.dropFirst(source.count)] = id
+        if identity?.folder ?? completions[source]?.identity.folder ?? false {
+            for (path, completion) in completions where path.hasPrefix(source + "/") {
+                completions[path] = nil
+                completions[destination + path.dropFirst(source.count)] = completion
             }
         }
-        sessionCompleted[source] = nil
-        sessionCompleted[destination] = identity
+        completions[source] = nil
+        completions[destination] = identity.map { Completion(identity: $0, original: (source as NSString).lastPathComponent, operation: operation) }
     }
     private func drainPending() {
         if rebuildPending || !pendingURLs.isEmpty { rebuild() }
@@ -573,10 +607,9 @@ struct PathMap {
         inventory.includeCompanions = companions
         state = .scanning
         generation += 1
-        let inventory = inventory, engine = engine, session = sessionCompleted, listed = rows.filter(\.done).map(\.entry)
+        let inventory = inventory, completed = completions.mapValues(\.identity), listed = rows.map(\.entry).filter { completions[$0.path] != nil }
         worker.async {
             let report = inventory.scanReport()
-            let completed = (engine?.completedPaths ?? [:]).merging(session) { recorded, _ in recorded }
             let frozen = Self.completedKeys(completed, scanned: report.entries, listed: listed)
             DispatchQueue.main.async { self.finishScan(report, frozen: frozen.keys, replaced: frozen.replaced) }
         }
@@ -588,14 +621,16 @@ struct PathMap {
         let missing = Set(report.missingRoots + report.blockedRoots.map(\.path))
         inventory.roots.removeAll { missing.contains($0) }
         var seen = Set<EntryKey>(), rows = rows
-        for i in rows.indices where rows[i].done {
+        let fresh = Dictionary(report.entries.map { (key($0), $0) }, uniquingKeysWith: { first, _ in first })
+        for i in rows.indices where completions[rows[i].entry.path] != nil {
             let old = key(rows[i].entry)
-            guard let entry = replaced[old] else { continue }
+            guard let entry = replaced[old] ?? fresh[old] else { continue }
             rows[i].entry = entry
+            guard replaced[old] != nil else { continue }
             usedNumbers[key(entry)] = usedNumbers.removeValue(forKey: old)
             manualRank[key(entry)] = manualRank.removeValue(forKey: old)
         }
-        let completed = rows.filter { $0.done && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
+        let completed = rows.filter { completions[$0.entry.path] != nil && frozen.contains(key($0.entry)) && seen.insert(key($0.entry)).inserted }
         // Rows can share a key (for example after a remap); keep the first id instead of trapping.
         var previous = Dictionary(rows.map { (key($0.entry), $0.id) }, uniquingKeysWith: { first, _ in first })
         // Saving often replaces a file. The new one at the same path in the same folder is
@@ -613,7 +648,9 @@ struct PathMap {
         var scanned = completed + report.entries.filter { !seen.contains(key($0)) && !excluded.contains($0.path) }.map {
             Row(id: previous[key($0)] ?? UUID(), entry: $0, original: $0.listedName, proposed: $0.listedName, automatic: $0.listedName, done: frozen.contains(key($0)))
         }
-        for i in scanned.indices { scanned[i].added = i }
+        // Another file at the path of a renamed one was never renamed itself.
+        for row in scanned where completions[row.entry.path] != nil && !frozen.contains(key(row.entry)) { completions[row.entry.path] = nil }
+        for i in scanned.indices { scanned[i].added = i; settle(&scanned[i]) }
         self.rows = scanned
         selection.formIntersection(Set(scanned.map(\.id)))
         scanIssues = report.missingRoots.map { String(localized: "No longer exists: \($0)") } + report.blockedRoots.map(\.message) + report.issues
@@ -640,7 +677,9 @@ struct PathMap {
             return
         }
         let visible = Set(visibleRows.map(\.id))
-        var updated = ordered(rows), proposals: [Proposal] = [], index = 0
+        var settled = rows
+        for i in settled.indices { settle(&settled[i]) }
+        var updated = ordered(settled), proposals: [Proposal] = [], index = 0
         let used = operation.action == .number ? Set(usedNumbers.values) : []
         var automatics: [Int: NamePreview] = [:]
         for i in updated.indices where !updated[i].done && visible.contains(updated[i].id) {
@@ -714,7 +753,9 @@ struct PathMap {
         parts += notes + scanNotes
         let problems = visibleRows.filter { !$0.done && $0.issue != nil }.count
         if outcome == nil && !rows.isEmpty && (plan.count > 0 || problems > 0 || parts.isEmpty) {
-            parts.append(ModelText.ready(changes: plan.count, problems: problems))
+            if plan.isEmpty && problems == 0 && completedCount == visibleRows.count && completedCount > 0 { parts.append(ModelText.alreadyRenamed(completedCount)) }
+            else if plan.isEmpty && problems == 0 && operation.action == .replace && !visibleRows.contains(where: { $0.preview?.sourceMatches.isEmpty == false && !$0.done }) { parts.append(ModelText.notFound(operation.search)) }
+            else { parts.append(ModelText.ready(changes: plan.count, problems: problems)) }
         }
         message = parts.isEmpty ? ModelText.dropToBegin : parts.joined(separator: " ")
     }
@@ -807,6 +848,7 @@ struct PathMap {
         rows = updated
         keepCompanionsListed(updated.filter { !$0.done })
         for step in steps { moveCompleted(from: step.source, to: step.destination, identity: step.identity) }
+        for row in updated where changed.contains(row.id) { completions[row.entry.path]?.original = row.original }
         state = .idle
         refreshHistory()
         let renamed = files + folders

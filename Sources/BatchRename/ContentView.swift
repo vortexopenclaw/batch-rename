@@ -246,6 +246,10 @@ private struct PreviewPane: View {
                 if !model.selection.isEmpty { Text("\(model.selection.count) selected").foregroundStyle(.secondary).monospacedDigit() }
                 TypesMenu(model: model)
                 Spacer()
+                if model.completedCount > 0 {
+                    Button("Rename Again", action: model.renameAgain).disabled(model.controlsLocked)
+                        .help("Lets you rename completed items again. Applies to the selected ones, or to all if none are selected.")
+                }
                 Button("Add Files or Folders…", action: model.choose).disabled(model.controlsLocked)
                 Button("Clear List", action: model.clear)
                     .disabled(model.controlsLocked)
