@@ -24,7 +24,13 @@ class VolumeTestCase: ScratchTestCase {
         /// Forced, like pulling the card.
         func pull() {
             guard attached else { return }
-            for _ in 0..<5 { if Disk.hdiutil(["detach", mount.path, "-force", "-quiet"]) == 0 { attached = false; return }; usleep(500_000) }
+            // A busy machine can unmount the disk but fail to eject it. The mount folder no longer names it then.
+            let node = VolumeFacts(mount.path).source
+            for _ in 0..<20 {
+                let unmounted = node.hasPrefix("/dev/disk") && VolumeFacts(mount.path).source != node
+                if Disk.hdiutil(["detach", unmounted ? node : mount.path, "-force", "-quiet"]) == 0 { attached = false; return }
+                usleep(500_000)
+            }
             XCTFail("Cannot detach \(mount.path)")
         }
         var device: Int32 { (try? Identity.read(mount.path).device) ?? -1 }
